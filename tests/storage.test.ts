@@ -402,3 +402,19 @@ describe('記事の公開設定', () => {
     expect(await a.manager.readNote(path)).toBe('text');
   });
 });
+
+it('読み込んだ Markdown のタイトルリンクは、リンク先の作成・改名後も一覧と本文で同じタグになる', async () => {
+  const { manager, backend } = await setup();
+  const path = 'article--12345678123456781234567812345678.md';
+  await backend.write('index.md', encode(`# 目次\n\n[企画?](${path}) [別名](${path})`));
+  await manager.refresh();
+  const index = async () => (await manager.listNotes()).find(note => note.path === 'index.md')!;
+  expect((await index()).tags).toEqual([]);
+  await backend.write(path, encode('# 企画?'));
+  await manager.refresh();
+  expect((await index()).tags).toEqual(['企画?']);
+  expect(await manager.readNote('index.md')).toBe(`# 目次\n\n[企画?] [別名](${path})`);
+  await backend.write(path, encode('# 別名'));
+  await manager.refresh();
+  expect((await index()).tags).toEqual(['別名']);
+});

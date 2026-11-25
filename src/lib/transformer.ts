@@ -99,7 +99,7 @@ export function fromMarkdown(text: string, resolveInternal?: (label: string, tar
     if (!match) return;
     const [, label, target] = match;
     let internal = false;
-    try { const path = decodeURIComponent(target.replace(/^\.\//, '')); internal = path === pagePath(label) || !!resolveInternal?.(label, path); } catch { /* 外部リンク等。 */ }
+    try { const path = decodeURIComponent(target.replace(/^\.\//, '')); internal = !!resolveInternal?.(label, path) || path === pagePath(label); } catch { /* 外部リンク等。 */ }
     if (internal) edits.push({ from: node.from, to: node.to, text: `[${label}]` });
     else if (isExternalUrl(target)) {
       const url = target.replace(/%28/gi, '(').replace(/%29/gi, ')');

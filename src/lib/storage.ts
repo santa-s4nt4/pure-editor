@@ -294,7 +294,8 @@ export class StorageManager {
   private syncAgain = false;
   private listeners = new Set<(event: StorageEvent) => void>();
   private titlePaths = new Map<string, string>();
-  private noteCache = new Map<string, { hash: string; note: Note }>();
+  private pathTitles = new Map<string, string>();
+  private noteCache = new Map<string, { hash: string; note: Note; links: { label: string; path: string }[] }>();
   private layoutHashes = new Map<string, string>();
   constructor(readonly backend: LocalBackend, private remote: RemoteBackend | null = null) {}
   get hasHistory() { return Object.keys(this.manifest.files).length > 0; }
@@ -377,9 +378,13 @@ export class StorageManager {
           const cached = this.noteCache.get(path);
           if (cached?.hash === hash && cached.note.updatedAt === entry.updatedAt) { notes.push(cached.note); continue; }
           const document = publicationDocument(decoder.decode(bytes));
-          const text = fromMarkdown(document.body);
+          const links: { label: string; path: string }[] = [];
+          const text = fromMarkdown(document.body, (label, target) => {
+            if (/\.md$/i.test(target) && !/^(?:[a-z][\w+.-]*:|\/|#)/i.test(target)) links.push({ label, path: target });
+            return false;
+          });
           const note = { publication: document.publication, path, title: noteTitle(text, filenameTitle(path)), tags: extractTags(text), excerpt: text.replace(/^#+\s+/gm, '').replace(/\n/g, ' ').slice(0, 100), updatedAt: entry.updatedAt };
-          this.noteCache.set(path, { hash, note }); notes.push(note);
+          this.noteCache.set(path, { hash, note, links }); notes.push(note);
         }
         return stale;
       });
@@ -390,9 +395,23 @@ export class StorageManager {
     if (this.paper) notes.push(...await this.paper.listNotes());
     notes.sort((a, b) => b.updatedAt - a.updatedAt || a.path.localeCompare(b.path, 'ja'));
     this.titlePaths = new Map([...notes].reverse().map(note => [note.title, note.path]));
-    return notes;
+    this.pathTitles = new Map(notes.map(note => [note.path.normalize('NFC'), note.title.normalize('NFC')]));
+    // An imported [title](title--id.md) is shown as [title] in the editor.
+    // Resolve it against this listing, even when only the destination changed.
+    return notes.map(note => {
+      const links = this.noteCache.get(note.path)?.links;
+      if (!links?.length) return note;
+      const tags = new Set(note.tags);
+      for (const link of links) if (this.isTitleLink(link.label, link.path)) tags.add(link.label);
+      return { ...note, tags: [...tags] };
+    });
   }
-  private editorText(text: string) { return fromMarkdown(publicationDocument(text).body, (label, path) => this.titlePaths.get(label) === this.resolvePath(path)); }
+  private isTitleLink(label: string, path: string) {
+    if (!/\.md$/i.test(path)) return false;
+    const title = this.pathTitles.get(path.normalize('NFC')) ?? this.pathTitles.get(this.resolvePath(path).normalize('NFC'));
+    return title === label.normalize('NFC');
+  }
+  private editorText(text: string) { return fromMarkdown(publicationDocument(text).body, (label, path) => this.isTitleLink(label, path)); }
   async readNote(path: string) {
     if (isPaperPath(path)) return this.paper?.readNote(path) ?? null;
     await this.listNotes();
