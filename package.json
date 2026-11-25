@@ -9,7 +9,8 @@
     "preview": "vite preview --host 127.0.0.1",
     "test": "vitest run",
     "test:e2e": "playwright test",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "import:scrapbox": "node --experimental-strip-types scripts/import-scrapbox.ts"
   },
   "dependencies": {
     "@codemirror/autocomplete": "^6.20.4",
@@ -31,9 +32,11 @@
   },
   "devDependencies": {
     "@playwright/test": "^1.56.0",
+    "@progfay/scrapbox-parser": "^10.1.1",
     "@tauri-apps/cli": "^2.9.0",
     "@types/node": "^24.0.0",
     "fake-indexeddb": "^6.2.0",
+    "sharp": "^0.34.5",
     "typescript": "^5.9.0",
     "vite": "^7.2.0",
     "vite-plugin-solid": "^2.11.0",
