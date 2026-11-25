@@ -78,6 +78,14 @@ button:disabled { cursor: wait; opacity: 0.5; }
   & img { display: block; max-inline-size: 100%; block-size: auto; margin-inline: auto; }
 }
 .cm-rule { position: relative; inline-size: 100%; block-size: 2.8em; }
+.cm-table-preview {
+  max-inline-size: 100%; overflow-x: auto; margin-block: 0.6em 1em;
+  & table { inline-size: 100%; border-collapse: collapse; line-height: 1.65; }
+  & :is(th, td) { min-inline-size: 4.5em; padding: 0.4em 0.65em; border: 1px solid color-mix(in srgb, var(--text-muted) 35%, transparent); text-align: start; vertical-align: top; white-space: normal; overflow-wrap: anywhere; }
+  & th { font-weight: 600; background: var(--surface-hover); }
+  & button { padding: 0; text-align: inherit; }
+  &:focus-visible { outline: 1px solid var(--text-faint); }
+}
 .cm-rule::after { content: ''; position: absolute; inset-inline: 0; inset-block-start: 50%; block-size: 0.0625rem; background: var(--text-faint); }
 /* マーカーの基準はフォントの字形でなく行ボックスの中心。チェックも同じ基準に揃えます。 */
 :is(.cm-list-marker, .cm-task-prefix) { display: inline-block; position: relative; inline-size: 1.5em; block-size: 1lh; vertical-align: top; }

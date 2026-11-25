@@ -12,6 +12,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { protectedRanges, scanReferences, videoEmbed, type Reference } from './transformer';
 import { mobile, native, type StorageManager } from './storage';
 import { mediaLine } from './media';
+import { markdownTables, TableWidget } from './table-preview';
 import { scrollIndicator } from './scrollbar';
 import { dataImageBlob } from './image-data';
 
@@ -213,7 +214,7 @@ const insertions = StateField.define<Map<string, number>>({
   },
 });
 
-function mediaExtension(storage: StorageManager): Extension {
+function mediaExtension(storage: StorageManager, onReference: EditorOptions['onReference']): Extension {
   const decorate = (state: EditorState): DecorationSet => {
     const text = state.doc.toString();
     const excluded = protectedRanges(text, false);
@@ -221,8 +222,24 @@ function mediaExtension(storage: StorageManager): Extension {
     const activeLine = (number: number) => state.selection.ranges.some(range =>
       number >= state.doc.lineAt(range.from).number && number <= state.doc.lineAt(range.to).number);
     const hiddenMedia: { from: number; to: number }[] = [];
+    const references = scanReferences(text);
+    const byStart = new Map(references.map(ref => [ref.from, ref]));
+    for (const table of state.field(markdownTables)) {
+      let previous = state.doc.lineAt(table.from).number - 1;
+      if (previous > 0 && !state.doc.line(previous).text.trim()) previous--;
+      const caption = previous > 0 ? state.doc.line(previous) : undefined;
+      const title = caption && /^\*\*(.+?)\*\*$/.exec(caption.text);
+      if (caption && title && (!activeLine(previous) || state.readOnly)) {
+        for (const from of [caption.from, caption.to - 2]) decorations.push({ from, to: from + 2, decoration: Decoration.replace({}) });
+      }
+      if (!state.readOnly && state.selection.ranges.some(range => range.from <= table.to && range.to >= table.from)) continue;
+      hiddenMedia.push({ from: table.from, to: table.to });
+      const widget = new TableWidget(table, state.doc, title?.[1] ?? '', byStart, onReference);
+      decorations.push({ from: table.from, to: table.to, decoration: Decoration.replace({ widget, block: true, inclusive: false }) });
+    }
     for (let number = 1; number <= state.doc.lines; number++) {
       const line = state.doc.line(number);
+      if (hiddenMedia.some(range => range.from <= line.from && range.to >= line.to)) continue;
       if (excluded.some(range => range.from <= line.from && range.to > line.from && !text.slice(range.from, range.to).startsWith('!['))) continue;
       const heading = /^( {0,3})(#{1,6})\s+/.exec(line.text);
       if (/^\s*---\s*$/.test(line.text)) {
@@ -260,7 +277,7 @@ function mediaExtension(storage: StorageManager): Extension {
         if (!active) hiddenMedia.push({ from: line.from, to: line.to });
       }
     }
-    for (const ref of scanReferences(text)) {
+    for (const ref of references) {
       if (hiddenMedia.some(range => ref.from >= range.from && ref.to <= range.to)) continue;
       if (activeLine(state.doc.lineAt(ref.from).number)) {
         const line = state.doc.lineAt(ref.from);
@@ -391,7 +408,7 @@ export function createEditor(options: EditorOptions): { view: EditorView; destro
         EditorState.phrases.of({ Completions: 'タグの候補' }),
         history(), markdown(), syntaxHighlighting(highlighting), EditorView.lineWrapping, drawSelection(), dropCursor(),
         EditorView.scrollMargins.of(() => ({ top: 56, bottom: 24 })),
-        placeholder('ただ、書く。'), mediaExtension(options.storage), insertions, indentUnit.of('   '),
+        placeholder('ただ、書く。'), markdownTables, mediaExtension(options.storage, options.onReference), insertions, indentUnit.of('   '),
         EditorView.contentAttributes.of({ 'aria-label': 'ノート本文', 'aria-multiline': 'true', spellcheck: 'false', autocapitalize: 'off', autocorrect: 'off' }),
         keymap.of([
           { key: 'ArrowUp', run: editor => enterMedia(editor, -1), shift: editor => enterMedia(editor, -1, true) },

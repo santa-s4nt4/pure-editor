@@ -759,3 +759,46 @@ test('表示名とURLをどちらの順で書いてもリンクを開き、保�
   await expect(page.locator('.cm-scrapbox-link')).toHaveText(['先にURL', '後ろにURL']);
   await expect(page.locator('.cm-hashtag')).toHaveText('通常タグ');
 });
+
+test('表の空セルと列揃えを保ち、セルをクリックして編集できる', async ({ page, isMobile }) => {
+  await newNote(page, isMobile, '制作メモ');
+  const editor = page.getByRole('textbox', { name: 'ノート本文' });
+  const tableText = '| 役割 | 担当者 | 所属 |\n| --- | :---: | ---: |\n| CD | | **制作** |\n| BP | A\\|B | 営業 |';
+  await editor.fill('# 制作メモ\n\n**制作者情報**\n\n' + tableText + '\n\n```md\n' + tableText + '\n```\n\n末尾');
+  await editor.press('Meta+ArrowDown');
+  const table = page.getByRole('table', { name: '制作者情報' });
+  await expect(table.getByRole('columnheader')).toHaveText(['役割', '担当者', '所属']);
+  await expect(table.getByRole('row').nth(1).getByRole('cell')).toHaveText(['CD', '', '制作']);
+  await expect(table.getByRole('cell', { name: 'A|B' })).toHaveCSS('text-align', 'center');
+  await expect(table.locator('strong')).toHaveText('制作');
+  await expect(page.getByRole('table')).toHaveCount(1);
+  await table.getByRole('row').nth(1).getByRole('cell').nth(1).click();
+  await expect(table).toHaveCount(0);
+  await page.keyboard.insertText('田中');
+  await editor.press('Meta+ArrowDown');
+  await expect(table.getByRole('row').nth(1).getByRole('cell')).toHaveText(['CD', '田中', '制作']);
+  await editor.press('Meta+s');
+  await page.reload();
+  await page.getByRole('button', { name: '制作メモ', exact: true }).click();
+  await expect(table.getByRole('cell', { name: '田中' })).toBeVisible();
+});
+
+test('表のタグを開くとタグを持つ記事とタイトルが完全一致する記事を一度ずつ表示する', async ({ page, isMobile }) => {
+  const editor = page.getByRole('textbox', { name: 'ノート本文' });
+  await newNote(page, isMobile, 'hoge');
+  await editor.fill('# hoge\n\n本文のみ');
+  await newNote(page, isMobile, 'hoge別冊');
+  await editor.fill('# hoge別冊\n\n本文のみ');
+  await newNote(page, isMobile, '取材メモ');
+  await editor.fill('# 取材メモ\n\n| 担当 |\n| --- |\n| [hoge] |\n\n末尾');
+  await editor.press('Meta+ArrowDown');
+  await page.getByRole('table').getByRole('button', { name: 'hoge', exact: true }).click();
+  await expect(page.locator('.home-heading h1')).toHaveText('hoge');
+  await expect(page.locator('.note-title')).toHaveCount(2);
+  await expect(page.locator('.note-title', { hasText: /^hoge$/ })).toHaveCount(1);
+  await expect(page.locator('.note-title', { hasText: /^取材メモ$/ })).toHaveCount(1);
+  await palette(page, isMobile);
+  await page.getByRole('combobox').fill('[hoge]');
+  await expect(page.getByRole('option', { name: /hoge別冊/ })).toHaveCount(0);
+  await expect(page.getByRole('option', { name: /^hoge/ })).toHaveCount(1);
+});
