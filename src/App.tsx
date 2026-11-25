@@ -21,6 +21,7 @@ import PublicationIcon from './components/PublicationIcon';
 import { ArticlePublisher, GitHubRepository, loadGithubToken, saveGithubToken, targetKey, validatePublishingTarget } from './lib/github-publisher';
 
 type PaletteAction = { id: string; label: string; detail: string; kind: 'note' | 'action'; run(): void | Promise<void> };
+const tagNames = (note: Note) => [note.title, ...note.tags].map(name => name.normalize('NFC'));
 const introduction = '# 余白から、はじめる。\n\n考えていることを、ひとつずつ。\n言葉にすると、少しだけ輪郭が見えてくる。\n\npure は、書くための静かな場所です。\n\n⌘ L でノートを探す。⌘ N で新しく書く。\n[思いついたこと] のように囲めば、タグになります。\n同じタグの文章を、まとめて見返せます。\n\n画像を置く。動画の URL を貼る。\n書いたものは、ふつうの Markdown として残ります。\n';
 
 export default function App(props: { initialArticle?: string } = {}) {
@@ -381,7 +382,7 @@ export default function App(props: { initialArticle?: string } = {}) {
     try {
       if (reference.kind === 'tag' || reference.kind === 'page') {
         await flush(); await reloadNotes();
-        if (notes().filter(note => note.tags.includes(reference.value)).length > 1) await goHome(reference.value);
+        if (notes().filter(note => tagNames(note).includes(reference.value.normalize('NFC'))).length > 1) await goHome(reference.value);
         return;
       }
       if (reference.kind === 'url') {
@@ -469,14 +470,14 @@ export default function App(props: { initialArticle?: string } = {}) {
     setDraft({ ...settings()! }); setTokenDraft(githubToken()); setSettingsError(''); setScreen('settings');
   }
   const filtered = createMemo(() => {
-    const value = query().trim().toLocaleLowerCase();
+    const value = query().trim().normalize('NFC').toLocaleLowerCase();
     const tags = [...value.matchAll(/\[([^\]\n]+)\]/g)].map(match => match[1]);
     const words = value.replace(/\[[^\]\n]+\]/g, ' ').trim().split(/\s+/).filter(Boolean);
-    return notes().filter(note => tags.every(tag => note.tags.some(t => t.toLocaleLowerCase() === tag)) && words.every(word => `${note.title} ${note.excerpt} ${note.tags.join(' ')}`.toLocaleLowerCase().includes(word)));
+    return notes().filter(note => tags.every(tag => tagNames(note).some(t => t.toLocaleLowerCase() === tag)) && words.every(word => `${note.title} ${note.excerpt} ${note.tags.join(' ')}`.normalize('NFC').toLocaleLowerCase().includes(word)));
   });
   const homeNotes = createMemo(() => {
     const value = homeQuery().trim().toLocaleLowerCase();
-    return notes().filter(note => (visibilityFilter() === 'all' || (note.publication?.visibility ?? 'private') === visibilityFilter()) && (!homeTag() || note.tags.includes(homeTag())) && `${note.title} ${note.tags.join(' ')}`.toLocaleLowerCase().includes(value));
+    return notes().filter(note => (visibilityFilter() === 'all' || (note.publication?.visibility ?? 'private') === visibilityFilter()) && (!homeTag() || tagNames(note).includes(homeTag().normalize('NFC'))) && `${note.title} ${note.tags.join(' ')}`.toLocaleLowerCase().includes(value));
   });
   const actions = createMemo<PaletteAction[]>(() => {
     publishStatus();
