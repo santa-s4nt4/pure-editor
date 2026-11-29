@@ -1,5 +1,19 @@
 import { expect, test } from '@playwright/test';
 
+test('ウィンドウを拡大・縮小しても公開範囲の左端が検索欄と記事一覧に揃う', async ({ page }) => {
+  await page.goto('/');
+  const filters = page.getByRole('group', { name: '記事の公開範囲' });
+  await expect(filters).toBeVisible();
+  for (const width of [390, 1710, 1060, 1920]) {
+    await page.setViewportSize({ width, height: 850 });
+    const left = await page.locator('.home-search input, .publication-filters button:first-child, .note-grid').evaluateAll(
+      elements => elements.map(element => element.getBoundingClientRect().left)
+    );
+    expect(left).toHaveLength(3);
+    expect(Math.max(...left) - Math.min(...left), `幅 ${width}px での左端のずれ`).toBeLessThan(1);
+  }
+});
+
 test('既存記事は非公開で、公開設定のある記事だけを絞り込み、本文に内部設定を表示しない', async ({ page, isMobile }) => {
   await page.goto('/'); await expect(page.locator('.writing-surface')).toHaveAttribute('aria-busy', 'false');
   await page.evaluate(async () => {

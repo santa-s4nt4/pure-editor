@@ -13,7 +13,7 @@ button:disabled { cursor: wait; opacity: 0.5; }
 .writing-surface, .home-surface { position: relative; }
 .home-surface { block-size: 100dvh; font-size: var(--font-size-body); line-height: 2; letter-spacing: var(--letter-spacing-body); }
 .home-scroll { block-size: 100%; overflow-y: auto; overscroll-behavior: none; padding-block: var(--page-top) var(--page-bottom); padding-inline: var(--page-gutter); }
-.home-heading, .home-search, .note-grid, .home-empty { max-inline-size: var(--home-measure); margin-inline: auto; }
+.home-heading, .home-search, .publication-filters, .note-grid, .home-empty { max-inline-size: var(--home-measure); margin-inline: auto; }
 .home-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 2rem; }
 .home-heading h1 { font-size: 1.7rem; margin: 0; font-weight: 400; letter-spacing: 0; }
 .visually-hidden { position: absolute; inline-size: 0.0625rem; block-size: 0.0625rem; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
@@ -221,7 +221,7 @@ button:disabled { cursor: wait; opacity: 0.5; }
 }
 
 /* Publication controls stay secondary to the writing. */
-.publication-filters { display: flex; gap: 1.4em; margin: -1.2em 0 2.6em; font-size: .78em; }
+.publication-filters { display: flex; gap: 1.4em; margin-block: -1.2em 2.6em; font-size: .78em; }
 .publication-filters button { border: 0; padding: .3em 0; background: none; color: var(--text-faint); cursor: pointer; font: inherit; }
 .publication-filters button[aria-pressed="true"] { color: var(--text-ink); box-shadow: 0 1px currentColor; }
 .publication-icon { display: inline-flex; align-items: center; justify-content: center; flex: 0 0 1em; inline-size: 1em; block-size: 1em; color: inherit; }
