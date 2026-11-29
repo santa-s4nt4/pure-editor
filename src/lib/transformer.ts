@@ -18,7 +18,7 @@ export function protectedRanges(text: string, includeLinks = true): TextRange[] 
     }
   } });
   tree.iterate({ enter(node) {
-    const source = text.slice(node.from, node.to);
+    const source = node.name === 'Link' ? text.slice(node.from, node.to) : '';
     const actualLink = node.name === 'Link' && (/\]\s*[([]/.test(source) || definitions.has(source.slice(1, -1).trim().replace(/\s+/g, ' ').toLocaleLowerCase()));
     if (literalNodes.has(node.name) || node.name === 'Image' || node.name === 'LinkReference' || (includeLinks && actualLink)) {
       ranges.push({ from: node.from, to: node.to });
@@ -48,6 +48,7 @@ export function pagePath(name: string): string {
 }
 
 export function scanReferences(text: string): Reference[] {
+  if (!text.includes('[')) return [];
   const protectedText = protectedRanges(text);
   const allowed = (from: number, to: number) => !protectedText.some(r => from < r.to && to > r.from);
   const refs: Reference[] = [];
@@ -90,6 +91,7 @@ export function toMarkdown(text: string, _resolvePath: (name: string) => string 
 }
 
 export function fromMarkdown(text: string, resolveInternal?: (label: string, target: string) => boolean): string {
+  if (!text.includes('](')) return text;
   const edits: (TextRange & { text: string })[] = [];
   const blocked = protectedRanges(text, false);
   parser.parse(text).iterate({ enter(node) {
@@ -125,6 +127,7 @@ export function noteTitle(text: string, fallback = '無題'): string {
 
 /** 保存先に応じて画像の URL だけを書き換える。コードは変更しない。 */
 export function mapImagePaths(text: string, map: (path: string) => string): string {
+  if (!text.includes('![')) return text;
   const edits: (TextRange & { text: string })[] = [];
   const tree = parser.parse(text);
   tree.iterate({ enter(node) {

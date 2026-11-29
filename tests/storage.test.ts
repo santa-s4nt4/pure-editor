@@ -1,5 +1,6 @@
 import 'fake-indexeddb/auto';
-import { describe, expect, it } from 'vitest';
+import { IDBFactory } from 'fake-indexeddb';
+import { describe, expect, it, vi } from 'vitest';
 import { BrowserBackend, StorageManager, SyncConflict, parseManifest, safeRelativePath, sha256, type LocalBackend, type RemoteBackend } from '../src/lib/storage';
 
 const encode = (text: string) => new TextEncoder().encode(text);
@@ -137,6 +138,45 @@ describe('ローカル保存と差分同期', () => {
     const b = await setup(remote); await b.manager.sync();
     expect(await b.manager.readNote('note.md')).toBe('committed');
     expect(decode((await remote.get('note.md'))!.bytes)).toBe('committed');
+  });
+  it('検証済みのファイルを受信するときは再アップロードせず、複数件の索引をまとめて保存する', async () => {
+    const remote = new MemoryRemote(); const a = await setup();
+    for (let i = 0; i < 12; i++) await a.manager.saveNote(`note-${i}.md`, `# 記事 ${i}`);
+    a.manager.setRemote(remote); expect(await a.manager.sync()).toBe(true);
+    const b = await setup(remote);
+    let gets = 0; let puts = 0; let indexWrites = 0;
+    const get = remote.get.bind(remote); const put = remote.put.bind(remote); const write = b.backend.write.bind(b.backend);
+    remote.get = async path => { gets++; return get(path); };
+    remote.put = async (...args) => { puts++; return put(...args); };
+    b.backend.write = async (path, bytes) => { if (path === '_sync.json') indexWrites++; await write(path, bytes); };
+    expect(await b.manager.sync()).toBe(true);
+    expect(gets).toBe(25); expect(puts).toBe(0);
+    expect(indexWrites).toBeGreaterThan(0); expect(indexWrites).toBeLessThan(12);
+    const writes = indexWrites;
+    expect(await b.manager.sync()).toBe(true);
+    expect(gets).toBe(26); expect(puts).toBe(0); expect(indexWrites).toBe(writes);
+  });
+  it('R2 の取得が待機中でもローカル記事を開いて保存でき、受信後も両方の編集を残す', async () => {
+    const remote = new MemoryRemote(); const a = await setup(remote);
+    await a.manager.saveNote('note.md', 'base'); await a.manager.sync();
+    const b = await setup(remote); await b.manager.sync();
+    await a.manager.saveNote('note.md', 'remote edit'); await a.manager.sync();
+    let started!: () => void; let resume!: () => void;
+    const waiting = new Promise<void>(resolve => { started = resolve; });
+    const release = new Promise<void>(resolve => { resume = resolve; });
+    const get = remote.get.bind(remote);
+    remote.get = async path => {
+      if (path.startsWith('_pure/objects/')) { started(); await release; }
+      return get(path);
+    };
+    const sync = b.manager.sync(); await waiting;
+    try {
+      expect(await b.manager.readNote('note.md')).toBe('base');
+      await b.manager.saveNote('note.md', 'local edit', 'base');
+    } finally { resume(); }
+    expect(await sync).toBe(true);
+    const texts = await Promise.all((await b.manager.listNotes()).map(note => b.manager.readNote(note.path)));
+    expect(texts.sort()).toEqual(['local edit', 'remote edit']);
   });
   it('入力中に Pull された文章も、保存時に競合ファイルへ残す', async () => {
     const { manager } = await setup();
@@ -279,6 +319,29 @@ describe('ローカル保存と差分同期', () => {
     const b = new BrowserBackend();
     expect(decode((await b.read('persistent.md'))!)).toBe('persistent');
     expect((await b.list()).some(file => file.path === 'persistent.md')).toBe(true);
+  });
+  it('旧版の IndexedDB から本文と更新日時を引き継ぎ、同じミリ秒の書き換えも検出する', async () => {
+    vi.stubGlobal('indexedDB', new IDBFactory());
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const request = indexedDB.open('pure-notes', 1);
+        request.onupgradeneeded = () => {
+          const files = request.result.createObjectStore('files', { keyPath: 'path' });
+          files.put({ path: 'old.md', updatedAt: 1234, bytes: encode('# 旧版') });
+        };
+        request.onsuccess = () => { request.result.close(); resolve(); };
+        request.onerror = () => reject(request.error);
+      });
+      const backend = new BrowserBackend(); const manager = new StorageManager(backend);
+      await manager.initialize();
+      expect((await manager.listNotes())[0]).toMatchObject({ title: '旧版', updatedAt: 1234 });
+      const now = vi.spyOn(Date, 'now').mockReturnValue(4321);
+      try {
+        await backend.write('old.md', encode('# 初回')); await manager.refresh();
+        await backend.write('old.md', encode('# 更新'));
+        expect((await manager.listNotes())[0].title).toBe('更新');
+      } finally { now.mockRestore(); }
+    } finally { vi.unstubAllGlobals(); }
   });
   it('パストラバーサルと不正なマニフェストを拒否する', () => {
     expect(() => safeRelativePath('../secret')).toThrow();

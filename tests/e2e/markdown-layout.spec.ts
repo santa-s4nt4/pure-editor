@@ -2,7 +2,7 @@ import { expect, test, type Page } from '@playwright/test';
 
 async function files(page: Page) {
   return page.evaluate(async () => {
-    const db = await new Promise<IDBDatabase>((resolve, reject) => { const r = indexedDB.open('pure-notes', 1); r.onsuccess = () => resolve(r.result); r.onerror = () => reject(r.error); });
+    const db = await new Promise<IDBDatabase>((resolve, reject) => { const r = indexedDB.open('pure-notes'); r.onsuccess = () => resolve(r.result); r.onerror = () => reject(r.error); });
     const rows = await new Promise<{ path: string; bytes: Uint8Array }[]>((resolve, reject) => { const tx = db.transaction('files', 'readonly'); const r = tx.objectStore('files').getAll(); tx.oncomplete = () => resolve(r.result); tx.onerror = () => reject(tx.error); });
     db.close(); return rows.map(row => ({ path: row.path, text: new TextDecoder().decode(row.bytes) }));
   });
@@ -26,7 +26,7 @@ test('既存 Markdown は起動時に原本を残して修正し、コードと�
   const original = '# 既存\n\n- parent\n  - child\n2025.1';
   const code = '# コード\n\n```md\n- sample\n2024.1\n```'; const updatedAt = 1_600_000_000_000;
   await page.evaluate(async ({ path, codePath, original, code, updatedAt }) => {
-    const db = await new Promise<IDBDatabase>((resolve, reject) => { const r = indexedDB.open('pure-notes', 1); r.onsuccess = () => resolve(r.result); r.onerror = () => reject(r.error); });
+    const db = await new Promise<IDBDatabase>((resolve, reject) => { const r = indexedDB.open('pure-notes'); r.onsuccess = () => resolve(r.result); r.onerror = () => reject(r.error); });
     await new Promise<void>((resolve, reject) => { const tx = db.transaction('files', 'readwrite'); const store = tx.objectStore('files'); for (const [filePath, text] of [[path, original], [codePath, code]]) store.put({ path: filePath, bytes: new TextEncoder().encode(text), updatedAt }); tx.oncomplete = () => resolve(); tx.onerror = () => reject(tx.error); }); db.close();
   }, { path, codePath, original, code, updatedAt });
   await page.reload(); await expect(page.locator('.writing-surface')).toHaveAttribute('aria-busy', 'false');

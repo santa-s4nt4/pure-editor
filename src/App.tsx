@@ -134,10 +134,35 @@ export default function App(props: { initialArticle?: string } = {}) {
     catch { report('一時保存領域がいっぱいです。⌘ S で保存してください。'); }
   };
   let notesReload = 0;
-  async function reloadNotes() {
+  async function reloadNotes(checkDisk = true) {
     const request = ++notesReload; const current = storage;
-    const next = await current.listNotes();
-    if (!disposed && request === notesReload && current === storage) setNotes(next);
+    const next = await current.listNotes(checkDisk);
+    if (!disposed && request === notesReload && current === storage) setNotes(previous =>
+      previous.length === next.length && previous.every((note, i) => note === next[i]) ? previous : next);
+  }
+  async function migrateLocalNotes(manager: StorageManager, restoreAll = false) {
+    const renamed = await manager.migrateNoteNames();
+    await manager.migrateMarkdownLayout();
+    if (renamed || restoreAll) await restoreRenamedDrafts(manager);
+  }
+  async function restoreRenamedDrafts(manager: StorageManager) {
+    if (manager !== storage || disposed) return;
+    for (const [from, to] of Object.entries(manager.renamedPaths)) {
+      const oldKey = journalKey(from); const newKey = journalKey(to);
+      const recovered = localStorage.getItem(oldKey);
+      if (recovered !== null && localStorage.getItem(newKey) === null) { localStorage.setItem(newKey, recovered); localStorage.removeItem(oldKey); }
+    }
+    const current = settings();
+    if (current?.lastFile) {
+      const path = manager.resolvePath(current.lastFile);
+      if (path !== current.lastFile) { setSettings({ ...current, lastFile: path }); await persistLastFile(path); }
+    }
+  }
+  async function welcomeIfEmpty(manager: StorageManager) {
+    if (manager !== storage || disposed || manager.hasHistory || notes().length) return;
+    const path = await manager.createNote('はじめに');
+    await manager.saveNamedNote(path, introduction);
+    await reloadNotes();
   }
   function bindStorage(manager: StorageManager) {
     unlistenStorage?.();
@@ -145,7 +170,7 @@ export default function App(props: { initialArticle?: string } = {}) {
     unlistenStorage = storage.onChange(event => {
       if (event.type === 'files') {
         workspace?.post('files', settings()?.folder || 'browser');
-        void reloadNotes().catch(error => report(String(error)));
+        if (ready()) void reloadNotes(false).catch(error => report(String(error)));
         clearTimeout(publishTimer);
         if (publisher) setPublishStatus('公開同期を待っています');
         if (ready() && !publishingPaused) publishTimer = setTimeout(() => { void syncPublished().catch(() => undefined); }, 1500);
@@ -153,7 +178,11 @@ export default function App(props: { initialArticle?: string } = {}) {
       else {
         setSyncStatus({ idle: '同期済み', syncing: '同期しています', offline: '接続が戻ると再同期します', error: '同期を完了できませんでした' }[event.state]);
         if (event.message) report(`${event.message} ローカルの文章は保存されています。`);
-        if (event.state === 'idle') void (async () => { if (ready()) await storage.migrateMarkdownLayout(); await reloadActiveAfterSync(); })().catch(error => report(String(error)));
+        if (event.state === 'idle' && ready()) void (async () => {
+          await migrateLocalNotes(manager);
+          await welcomeIfEmpty(manager);
+          if (manager === storage) await reloadActiveAfterSync();
+        })().catch(error => report(String(error)));
       }
     });
   }
@@ -197,10 +226,11 @@ export default function App(props: { initialArticle?: string } = {}) {
   async function reloadActiveAfterSync() {
     if (!editor || dirty || !activePath()) return;
     const current = editor;
+    const doc = current.view.state.doc;
     const previousPath = activePath();
     const path = storage.resolvePath(previousPath);
     const content = await storage.readNote(path);
-    if (current !== editor || activePath() !== previousPath || dirty) return;
+    if (current !== editor || activePath() !== previousPath || dirty || current.view.state.doc !== doc) return;
     const resolved = storage.resolvePath(path);
     if (resolved !== previousPath) {
       setActivePath(resolved); history.renamePaths(value => storage.resolvePath(value));
@@ -538,8 +568,7 @@ export default function App(props: { initialArticle?: string } = {}) {
         await relocateImages(settings()!, next);
         const manager = new StorageManager(await createBackend(next), native && next.syncEnabled ? new R2Backend(next) : null);
         await manager.initialize(); await bindPaper(manager);
-        if (native && next.syncEnabled) await manager.sync();
-        await manager.migrateNoteNames(); await manager.migrateMarkdownLayout();
+        if (!next.syncEnabled) { await manager.migrateNoteNames(); await manager.migrateMarkdownLayout(); }
         await persistSettings(next);
         clearOutline?.(); clearOutline = undefined; editor?.destroy(); editor = undefined; dirty = false;
         setSettings(next); bindStorage(manager);
@@ -561,10 +590,18 @@ export default function App(props: { initialArticle?: string } = {}) {
     finally { publishingPaused = false; setBusy(false); }
   }
   function updateDraft(key: keyof Settings, value: string | boolean) { setDraft(previous => previous ? { ...previous, [key]: value } : null); }
+  let diskRefresh: Promise<void> | undefined;
   async function refreshFromDisk() {
     if (!ready() || busy()) return;
-    try { await flush(); await storage.refresh(); await storage.sync(); await paperNotebook?.refresh(); await reloadActiveAfterSync(); await syncPublished(); }
-    catch (error) { report(String(error)); }
+    if (diskRefresh) return diskRefresh;
+    diskRefresh = (async () => {
+      await flush();
+      if (!await storage.refresh()) await reloadNotes(false);
+      if (publisher && !publishingPaused) await syncPublished().catch(() => undefined);
+      else await storage.sync();
+      await paperNotebook?.refresh(); await reloadActiveAfterSync();
+    })().catch(error => report(String(error))).finally(() => { diskRefresh = undefined; });
+    return diskRefresh;
   }
   function scrollOutline(event: WheelEvent) {
     if (!editor || event.ctrlKey || Math.abs(event.deltaX) > Math.abs(event.deltaY)) return;
@@ -615,24 +652,15 @@ export default function App(props: { initialArticle?: string } = {}) {
           catch (error) { report(String(error)); setPaperClient(client); }
         }
         await bindPaper(manager);
-        if (native && currentSettings.syncEnabled) { manager.setRemote(new R2Backend(currentSettings)); await manager.sync(); }
-        await manager.migrateNoteNames();
-        await manager.migrateMarkdownLayout();
-        for (const [from, to] of Object.entries(manager.renamedPaths)) {
-          const oldKey = journalKey(from); const newKey = journalKey(to);
-          const recovered = localStorage.getItem(oldKey);
-          if (recovered !== null && localStorage.getItem(newKey) === null) { localStorage.setItem(newKey, recovered); localStorage.removeItem(oldKey); }
-        }
-        if (currentSettings.lastFile) { currentSettings.lastFile = manager.resolvePath(currentSettings.lastFile); await persistLastFile(currentSettings.lastFile); }
-        await reloadNotes();
-        if (!notes().length && !manager.hasHistory) {
-          const path = await manager.createNote('はじめに');
-          await manager.saveNamedNote(path, introduction);
-          await reloadNotes();
-        }
+        const r2Enabled = native && currentSettings.syncEnabled;
+        if (r2Enabled) { manager.setRemote(new R2Backend(currentSettings)); await restoreRenamedDrafts(manager); }
+        else await migrateLocalNotes(manager, true);
+        await reloadNotes(false);
+        if (!r2Enabled) await welcomeIfEmpty(manager);
         try { setGithubToken(await loadGithubToken()); connectPublisher(); } catch (error) { setPublishStatus(String(error)); }
         setReady(true);
-        void syncPublished().catch(() => undefined);
+        if (publisher) void syncPublished().catch(() => undefined);
+        else if (r2Enabled) void manager.sync();
         if (paperConnected()) void paperNotebook?.refresh().then(() => reloadActiveAfterSync()).catch(error => report(String(error)));
         const restore = sessionStorage.getItem('pure-restore-visit');
         sessionStorage.removeItem('pure-restore-visit');

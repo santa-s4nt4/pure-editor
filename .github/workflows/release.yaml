@@ -17,8 +17,8 @@ on:
         options: [both, macos, ios]
 
 concurrency:
-  group: pure-release-${{ github.ref }}
-  cancel-in-progress: true
+  group: pure-build-${{ github.sha }}-${{ inputs.platform || 'both' }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -28,8 +28,15 @@ jobs:
     name: Verify and build frontend (Linux)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    outputs:
+      version: ${{ steps.app.outputs.version }}
     steps:
       - uses: actions/checkout@v4
+      - name: Read app version
+        id: app
+        run: |
+          version=$(python3 scripts/ci/artifacts.py app-version)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-node@v4
         with:
           node-version: '22.12.0'
@@ -89,6 +96,9 @@ jobs:
     if: ${{ always() && !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    concurrency:
+      group: pure-publish-${{ needs.verify.outputs.version }}-${{ github.ref }}
+      cancel-in-progress: false
     permissions:
       contents: write
     steps:
@@ -104,7 +114,7 @@ jobs:
             echo "macOS: $MACOS_RESULT"
             echo "iOS: $IOS_RESULT"
             echo 'Native builds that succeeded remain in this run’s Artifacts for 7 days.'
-            echo 'latest-build is updated only when both platforms succeed at the same commit.'
+            echo 'A versioned Release is published after both packages pass verification on main.'
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/checkout@v4
         if: ${{ needs.macos.result == 'success' && needs.ios.result == 'success' }}

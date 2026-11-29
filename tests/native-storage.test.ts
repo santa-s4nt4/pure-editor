@@ -21,6 +21,23 @@ afterEach(async () => { await actual.rm(root, { recursive: true, force: true });
 const config = (images: string): Settings => ({ folder: join(root, 'Notes'), imagesFolder: join(root, images), endpoint: '', bucket: '', accessKeyId: '', secretAccessKey: '', syncEnabled: false, lastFile: '' });
 
 describe('ネイティブ FS アダプターの保存先', () => {
+  it('500件の一覧を開いた後、記事を1件開く際はその本文だけを読み、変更のない再走査では本文を読まない', async () => {
+    const settings = config('Pictures');
+    const backend = await createBackend(settings);
+    const paths = Array.from({ length: 500 }, (_, i) => `記事-${i}.md`);
+    await Promise.all(paths.map((path, i) => actual.writeFile(join(settings.folder, path), `# 記事 ${i}\n\n本文 [タグ]`)));
+    const manager = new StorageManager(backend);
+    await manager.initialize();
+    expect(await manager.listNotes()).toHaveLength(500);
+    const read = vi.spyOn(backend, 'read');
+    const countBodies = () => read.mock.calls.filter(([path]) => path.endsWith('.md')).length;
+    expect(await manager.readNote(paths[250])).toContain('# 記事 250');
+    expect(countBodies()).toBe(1);
+    read.mockClear();
+    await manager.refresh();
+    await manager.listNotes();
+    expect(countBodies()).toBe(0);
+  });
   it('別フォルダの画像を実ファイルに保存し、.md に相対パスを書く', async () => {
     const settings = config('My Pictures');
     const manager = new StorageManager(await createBackend(settings)); await manager.initialize();

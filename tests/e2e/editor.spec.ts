@@ -559,7 +559,7 @@ test('同じ位置からの往復スワイプと小さな矢印表示', async ({
 test('Paper のオフライン編集でも元のファイル名と参照ファイルを維持する', async ({ page }) => {
   const path = `Paper/${'a'.repeat(32)}/既存の名前.paper`;
   await page.evaluate(async path => {
-    const db = await new Promise<IDBDatabase>((resolve, reject) => { const request = indexedDB.open('pure-notes', 1); request.onsuccess = () => resolve(request.result); request.onerror = () => reject(request.error); });
+    const db = await new Promise<IDBDatabase>((resolve, reject) => { const request = indexedDB.open('pure-notes'); request.onsuccess = () => resolve(request.result); request.onerror = () => reject(request.error); });
     await new Promise<void>((resolve, reject) => {
       const transaction = db.transaction('files', 'readwrite'); const store = transaction.objectStore('files');
       const data = { version: 1, documents: [{ path, id: 'id:fixture', name: '既存の名前.paper', remotePath: '/企業/既存の名前.paper', markdown: '# Paper の記事\n\n本文', revision: 3, dirty: false, updatedAt: Date.now() }] };
@@ -578,7 +578,7 @@ test('Paper のオフライン編集でも元のファイル名と参照ファ�
   await page.getByRole('button', { name: '編集した Paper', exact: true }).click();
   await expect(editor).toContainText('オフラインの変更');
   const result = await page.evaluate(async path => {
-    const db = await new Promise<IDBDatabase>(resolve => { const request = indexedDB.open('pure-notes', 1); request.onsuccess = () => resolve(request.result); });
+    const db = await new Promise<IDBDatabase>(resolve => { const request = indexedDB.open('pure-notes'); request.onsuccess = () => resolve(request.result); });
     const get = (path: string) => new Promise<any>(resolve => { const request = db.transaction('files').objectStore('files').get(path); request.onsuccess = () => resolve(request.result); });
     const cache = JSON.parse(new TextDecoder().decode((await get('.paper/documents.json')).bytes));
     const original = new TextDecoder().decode((await get(path)).bytes);
@@ -751,7 +751,7 @@ test('表示名とURLをどちらの順で書いてもリンクを開き、保�
   await expect(editor).toContainText('[後ろにURL https://example.com/second]');
   await editor.press('Meta+ArrowDown'); await editor.press('Meta+s');
   await expect.poll(() => page.evaluate(async () => {
-    const db = await new Promise<IDBDatabase>(resolve => { const request = indexedDB.open('pure-notes', 1); request.onsuccess = () => resolve(request.result); });
+    const db = await new Promise<IDBDatabase>(resolve => { const request = indexedDB.open('pure-notes'); request.onsuccess = () => resolve(request.result); });
     const rows = await new Promise<{ bytes: Uint8Array }[]>(resolve => { const request = db.transaction('files').objectStore('files').getAll(); request.onsuccess = () => resolve(request.result); });
     db.close(); return rows.some(row => new TextDecoder().decode(row.bytes).includes('[後ろにURL](https://example.com/second)'));
   })).toBe(true);

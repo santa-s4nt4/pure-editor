@@ -4,10 +4,12 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import plistlib
 import shutil
 import subprocess
 import tempfile
 import unittest
+import zipfile
 from unittest.mock import patch
 
 
@@ -24,10 +26,12 @@ class ReleaseArtifactsTest(unittest.TestCase):
         directory = tempfile.TemporaryDirectory(prefix="pure-ci-test-")
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
+        (self.root / "package.json").write_text('{"version": "1.2.3"}')
         env = patch.dict(os.environ, {
             "GITHUB_SHA": COMMIT,
             "GITHUB_OUTPUT": str(self.root / "step-output"),
             "GITHUB_REPOSITORY": "test/pure",
+            "GITHUB_REF": "refs/heads/main",
             "PURE_BUILD_RUNNER": "test-runner",
             "PYTHONDONTWRITEBYTECODE": "1",
         })
@@ -43,7 +47,9 @@ class ReleaseArtifactsTest(unittest.TestCase):
         release = self.root / "release"
         release.mkdir()
         for platform, (asset, _) in artifacts.PACKAGES.items():
-            (self.root / asset).write_bytes(f"synthetic {platform}".encode())
+            with zipfile.ZipFile(self.root / asset, "w") as archive:
+                path = "pure.app/Contents/Info.plist" if platform == "macos" else "Payload/pure.app/Info.plist"
+                archive.writestr(path, plistlib.dumps({"CFBundleShortVersionString": "1.2.3"}))
             artifacts.record_native(self.root, platform)
             for name in (asset, f"{platform}-build.json"):
                 shutil.move(self.root / name, release / name)
@@ -64,6 +70,7 @@ class ReleaseArtifactsTest(unittest.TestCase):
         artifacts.verify_release(self.root)
         info = json.loads((release / "build-info.json").read_text())
         self.assertEqual(info["commit"], COMMIT)
+        self.assertEqual(info["appVersion"], "1.2.3")
         self.assertEqual({p["platform"] for p in info["packages"]}, {"macos", "ios"})
         for package in info["packages"]:
             self.assertEqual(package["sha256"], artifacts.digest(release / package["asset"]))
@@ -92,6 +99,18 @@ class ReleaseArtifactsTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Missing or empty"):
             artifacts.verify_release(self.root)
 
+    def test_packages_from_a_different_version_are_rejected(self):
+        self.make_pair()
+        (self.root / "package.json").write_text('{"version": "1.2.4"}')
+        with self.assertRaisesRegex(ValueError, "macos package"):
+            artifacts.verify_release(self.root)
+
+    def test_native_bundle_with_wrong_version_cannot_be_stamped(self):
+        with zipfile.ZipFile(self.root / "pure-ios-unsigned.ipa", "w") as archive:
+            archive.writestr("Payload/pure.app/Info.plist", plistlib.dumps({"CFBundleShortVersionString": "1.0"}))
+        with self.assertRaisesRegex(ValueError, "bundle version"):
+            artifacts.record_native(self.root, "ios")
+
     def install_ci_tools(self):
         scripts = self.root / "scripts/ci"
         scripts.mkdir(parents=True)
@@ -100,12 +119,23 @@ class ReleaseArtifactsTest(unittest.TestCase):
         binary.mkdir()
         # Every gh command is recorded, so a failed guard cannot publish silently.
         gh = binary / "gh"
-        gh.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$GH_TEST_LOG"\n'
-                      'if [ "$1" = api ]; then printf "%s\\n" "$GH_TEST_MAIN"; fi\n')
+        gh.write_text('''#!/bin/sh
+printf "%s\\n" "$*" >> "$GH_TEST_LOG"
+case "$*" in
+  api*contents/package.json*) printf '{"version":"%s"}\\n' "$GH_TEST_VERSION" ;;
+  api*compare/*) echo ahead ;;
+  api*) echo "$GH_TEST_MAIN" ;;
+  "release view"*) test -n "$GH_TEST_DRAFT" && echo "$GH_TEST_DRAFT" ;;
+esac
+''')
         gh.chmod(0o755)
+        git = binary / "git"
+        git.write_text('#!/bin/sh\nprintf "%s" "$GH_TEST_TAG"\n')
+        git.chmod(0o755)
         os.environ["PATH"] = str(binary) + os.pathsep + os.environ["PATH"]
         os.environ["GH_TEST_LOG"] = str(self.root / "gh-log")
         os.environ["GH_TEST_MAIN"] = COMMIT
+        os.environ["GH_TEST_VERSION"] = "1.2.3"
 
     def publish(self):
         return subprocess.run(["bash", str(REPO / "scripts/ci/publish-release.sh")],
@@ -133,8 +163,38 @@ class ReleaseArtifactsTest(unittest.TestCase):
         result = self.publish()
         self.assertEqual(result.returncode, 0, result.stderr)
         commands = (self.root / "gh-log").read_text()
-        self.assertIn("release upload latest-build release/pure-macos.zip "
-                      "release/pure-ios-unsigned.ipa release/build-info.json --clobber", commands)
+        self.assertIn("release create v1.2.3 release/pure-macos.zip "
+                      "release/pure-ios-unsigned.ipa release/build-info.json --target " + COMMIT, commands)
+        self.assertIn("--latest=true", commands)
+
+    def test_newer_version_can_finish_before_an_older_version(self):
+        self.install_ci_tools()
+        self.make_pair()
+        os.environ.update(GH_TEST_MAIN=OTHER_COMMIT, GH_TEST_VERSION="1.3.0")
+        result = self.publish()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        commands = (self.root / "gh-log").read_text()
+        self.assertIn("release create v1.2.3", commands)
+        self.assertIn("--latest=false", commands)
+
+    def test_published_version_is_immutable_and_draft_is_resumable(self):
+        self.install_ci_tools()
+        self.make_pair()
+        os.environ["GH_TEST_DRAFT"] = "false"
+        self.assertEqual(self.publish().returncode, 0)
+        log = self.root / "gh-log"
+        self.assertNotRegex(log.read_text(), r"release (upload|edit|create)")
+        os.environ["GH_TEST_DRAFT"] = "true"
+        self.assertEqual(self.publish().returncode, 0)
+        self.assertIn("release upload v1.2.3", log.read_text())
+        self.assertIn("--draft=false", log.read_text())
+
+    def test_existing_tag_for_another_commit_cannot_be_reused(self):
+        self.install_ci_tools()
+        self.make_pair()
+        os.environ["GH_TEST_TAG"] = OTHER_COMMIT + "\trefs/tags/v1.2.3"
+        self.assertNotEqual(self.publish().returncode, 0)
+        self.assertNotRegex((self.root / "gh-log").read_text(), r"release (upload|edit|create)")
 
     def test_native_build_stops_before_npm_when_frontend_is_wrong(self):
         self.install_ci_tools()

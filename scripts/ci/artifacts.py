@@ -5,8 +5,10 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import plistlib
 import re
 import sys
+import zipfile
 
 
 PACKAGES = {
@@ -20,6 +22,13 @@ def current_commit():
     if not re.fullmatch(r"[0-9a-f]{40}", commit):
         raise ValueError("GITHUB_SHA must be a full source commit SHA.")
     return commit
+
+
+def app_version(root):
+    version = read_json(root / "package.json").get("version")
+    if not isinstance(version, str) or not re.fullmatch(r"(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*)){2}", version):
+        raise ValueError("The app version must be major.minor.patch.")
+    return version
 
 
 def write_json(path, value):
@@ -46,7 +55,7 @@ def digest(path):
 def frontend(root, stamp=False):
     dist = root / "dist"
     digest(dist / "index.html")
-    expected = {"version": 1, "commit": current_commit()}
+    expected = {"version": 1, "appVersion": app_version(root), "commit": current_commit()}
     marker = dist / "pure-build.json"
     if stamp:
         write_json(marker, expected)
@@ -56,9 +65,16 @@ def frontend(root, stamp=False):
 
 def record_native(root, platform):
     asset, target = PACKAGES[platform]
+    version = app_version(root)
+    plist_path = r"[^/]+\.app/Contents/Info\.plist" if platform == "macos" else r"Payload/[^/]+\.app/Info\.plist"
+    with zipfile.ZipFile(root / asset) as archive:
+        matches = [name for name in archive.namelist() if re.fullmatch(plist_path, name)]
+        if len(matches) != 1 or plistlib.loads(archive.read(matches[0])).get("CFBundleShortVersionString") != version:
+            raise ValueError(f"The {platform} bundle version does not match {version}.")
     manifest = f"{platform}-build.json"
     metadata = {
         "version": 1,
+        "appVersion": version,
         "platform": platform,
         "commit": current_commit(),
         "target": target,
@@ -74,11 +90,13 @@ def record_native(root, platform):
 def verify_release(root):
     release = root / "release"
     commit = current_commit()
+    version = app_version(root)
     packages = []
     for platform, (asset, target) in PACKAGES.items():
         metadata = read_json(release / f"{platform}-build.json")
         expected = {
             "version": 1,
+            "appVersion": version,
             "platform": platform,
             "commit": commit,
             "target": target,
@@ -89,20 +107,22 @@ def verify_release(root):
             raise ValueError(f"{platform} package does not match this commit or its recorded digest.")
         packages.append(metadata)
     write_json(release / "build-info.json", {
-        "version": 1, "commit": commit, "packages": packages,
+        "version": 1, "appVersion": version, "commit": commit, "packages": packages,
     })
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=[
-        "stamp-frontend", "verify-frontend", "record-native", "verify-release",
+        "app-version", "stamp-frontend", "verify-frontend", "record-native", "verify-release",
     ])
     parser.add_argument("platform", nargs="?", choices=PACKAGES)
     args = parser.parse_args()
     root = Path.cwd()
     try:
-        if args.command in ("stamp-frontend", "verify-frontend"):
+        if args.command == "app-version":
+            print(app_version(root))
+        elif args.command in ("stamp-frontend", "verify-frontend"):
             frontend(root, stamp=args.command == "stamp-frontend")
         elif args.command == "record-native":
             if not args.platform:

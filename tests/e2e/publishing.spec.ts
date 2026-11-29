@@ -3,7 +3,7 @@ import { expect, test } from '@playwright/test';
 test('既存記事は非公開で、公開設定のある記事だけを絞り込み、本文に内部設定を表示しない', async ({ page, isMobile }) => {
   await page.goto('/'); await expect(page.locator('.writing-surface')).toHaveAttribute('aria-busy', 'false');
   await page.evaluate(async () => {
-    const db = await new Promise<IDBDatabase>((resolve, reject) => { const request = indexedDB.open('pure-notes', 1); request.onsuccess = () => resolve(request.result); request.onerror = () => reject(request.error); });
+    const db = await new Promise<IDBDatabase>((resolve, reject) => { const request = indexedDB.open('pure-notes'); request.onsuccess = () => resolve(request.result); request.onerror = () => reject(request.error); });
     const encode = (text: string) => new TextEncoder().encode(text);
     const publication = { repository: 'santa-s4nt4/pure-notes', branch: 'main', visibility: 'public', revision: '11111111-1111-4111-8111-111111111111', parent: null };
     await new Promise<void>((resolve, reject) => {
