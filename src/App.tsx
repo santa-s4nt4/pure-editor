@@ -1,4 +1,4 @@
-import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from 'solid-js';
+import { For, Show, createEffect, createMemo, createSelector, createSignal, onCleanup, onMount } from 'solid-js';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { invoke } from '@tauri-apps/api/core';
 import { EditorView } from '@codemirror/view';
@@ -24,6 +24,12 @@ import { ArticlePublisher, GitHubRepository, loadGithubToken, saveGithubToken, t
 
 type PaletteAction = { id: string; label: string; detail: string; kind: 'note' | 'action'; run(): void | Promise<void> };
 const tagNames = (note: Note) => [note.title, ...note.tags].map(name => name.normalize('NFC'));
+// iPhone では表示範囲の先まで用意し、末尾が近づくたびに続きを追加する。
+const pageSize = 48;
+function nearEnd(element: HTMLElement) {
+  return element.scrollHeight - element.scrollTop < element.clientHeight * 2;
+}
+
 const introduction = '# 余白から、はじめる。\n\n考えていることを、ひとつずつ。\n言葉にすると、少しだけ輪郭が見えてくる。\n\npure は、書くための静かな場所です。\n\n⌘ L でノートを探す。⌘ N で新しく書く。\n[思いついたこと] のように囲めば、タグになります。\n同じタグの文章を、まとめて見返せます。\n\n画像を置く。動画の URL を貼る。\n書いたものは、ふつうの Markdown として残ります。\n';
 
 export default function App(props: { initialArticle?: string } = {}) {
@@ -53,14 +59,19 @@ export default function App(props: { initialArticle?: string } = {}) {
   const articleIsPublic = createMemo(() => currentArticle()?.publication?.visibility === 'public');
   const [homeQuery, setHomeQuery] = createSignal('');
   const [homeTag, setHomeTag] = createSignal('');
+  const [homeLimit, setHomeLimit] = createSignal(pageSize);
+  const [paletteLimit, setPaletteLimit] = createSignal(pageSize);
   const [activeTitle, setActiveTitle] = createSignal('');
   const [deleted, setDeleted] = createSignal<{ path: string; backup: string; fromHome?: boolean } | null>(null);
   const [swipedRow, setSwipedRow] = createSignal<{ path: string; offset: number; dragging: boolean; full: boolean } | null>(null);
+  const isSwiped = createSelector(createMemo(() => swipedRow()?.path));
+  const rowSwipe = (path: string) => isSwiped(path) ? swipedRow() : null;
   const [viewerImage, setViewerImage] = createSignal<HTMLImageElement>();
   const [palette, setPalette] = createSignal(false);
   const [screen, setScreen] = createSignal<'notes' | 'settings'>('notes');
   const [query, setQuery] = createSignal('');
   const [selected, setSelected] = createSignal(0);
+  const isSelected = createSelector(selected);
   const [settings, setSettings] = createSignal<Settings | null>(null);
   const [draft, setDraft] = createSignal<Settings | null>(null);
   const [busy, setBusy] = createSignal(false);
@@ -109,7 +120,7 @@ export default function App(props: { initialArticle?: string } = {}) {
 
   function currentVisit(): Visit {
     const selection = editor?.view.state.selection.main;
-    return home() || !editor ? { kind: 'home', tag: homeTag(), query: homeQuery(), scroll: homeScroller.scrollTop } : { kind: 'note', path: activePath(), anchor: selection?.anchor, head: selection?.head, scroll: editor?.view.scrollDOM.scrollTop };
+    return home() || !editor ? { kind: 'home', tag: homeTag(), query: homeQuery(), scroll: homeScroller.scrollTop, limit: homeLimit() } : { kind: 'note', path: activePath(), anchor: selection?.anchor, head: selection?.head, scroll: editor?.view.scrollDOM.scrollTop };
   }
   async function travel(direction: number) {
     if (navigatingHistory) { pendingTravel = direction; return; }
@@ -289,7 +300,9 @@ export default function App(props: { initialArticle?: string } = {}) {
   function updateTitle(text: string) {
     const title = noteTitle(text, filenameTitle(activePath()) || '無題');
     if (native && !mobile && activeTitle() !== title) void import('@tauri-apps/api/window').then(({ getCurrentWindow }) => getCurrentWindow().setTitle(title)).catch(error => report(String(error)));
-    setActiveTitle(title); document.title = `${title} — pure`;
+    if (activeTitle() !== title || document.title !== `${title} — pure`) {
+      setActiveTitle(title); document.title = `${title} — pure`;
+    }
     if (!mobile) { setOutline(articleOutline(text)); measureOutline(); }
   }
   function bindOutline(view: EditorView) {
@@ -370,7 +383,10 @@ export default function App(props: { initialArticle?: string } = {}) {
     if (!restore) history.push({ kind: 'home', tag }, currentVisit());
     setViewerImage(undefined);
     clearOutline?.(); clearOutline = undefined; editor?.destroy(); editor = undefined; dirty = false;
-    setSwipedRow(null); setActivePath(''); setHome(true); setHomeTag(tag); setHomeQuery(restore?.query ?? ''); document.title = tag ? `${tag} — pure` : 'pure'; closePalette(); await reloadNotes();
+    setHomeLimit(restore?.limit ?? pageSize);
+    setSwipedRow(null); setActivePath(''); setHome(true); setHomeTag(tag); setHomeQuery(restore?.query ?? '');
+    document.title = tag ? `${tag} — pure` : 'pure'; closePalette();
+    await reloadNotes(!mobile);
     requestAnimationFrame(() => { if (home()) homeScroller.scrollTop = restore?.scroll ?? 0; });
   }
   async function newPage() {
@@ -416,7 +432,7 @@ export default function App(props: { initialArticle?: string } = {}) {
   async function followReference(reference: Reference) {
     try {
       if (reference.kind === 'tag' || reference.kind === 'page') {
-        await flush(); await reloadNotes();
+        await flush(); await reloadNotes(!mobile);
         if (notes().filter(note => tagNames(note).includes(reference.value.normalize('NFC'))).length > 1) await goHome(reference.value);
         return;
       }
@@ -493,8 +509,9 @@ export default function App(props: { initialArticle?: string } = {}) {
   function openPalette(value = '') {
     setSwipedRow(null);
     if (value !== pendingPaperFile?.name) setPaperMatches([]);
-    setArticleMenuError(''); setScreen('notes'); setQuery(value); setSelected(0); setPalette(true);
-    void reloadNotes().catch(error => report(String(error)));
+    setArticleMenuError(''); setScreen('notes'); setQuery(value); setPaletteLimit(pageSize); setSelected(0); setPalette(true);
+    // iOS のローカルファイルは変更通知と前面復帰時に更新済み。パレットのたびに全件を調べない。
+    if (!mobile) void reloadNotes().catch(error => report(String(error)));
   }
   function closePalette() {
     setPalette(false);
@@ -505,23 +522,32 @@ export default function App(props: { initialArticle?: string } = {}) {
     setDraft({ ...settings()! }); setTokenDraft(githubToken()); setSettingsError(''); setScreen('settings');
   }
   const filtered = createMemo(() => {
+    if (!palette() || screen() !== 'notes') return [];
     const value = query().trim().normalize('NFC').toLocaleLowerCase();
+    if (!value) return notes();
     const tags = [...value.matchAll(/\[([^\]\n]+)\]/g)].map(match => match[1]);
     const words = value.replace(/\[[^\]\n]+\]/g, ' ').trim().split(/\s+/).filter(Boolean);
     return notes().filter(note => tags.every(tag => tagNames(note).some(t => t.toLocaleLowerCase() === tag)) && words.every(word => `${note.title} ${note.excerpt} ${note.tags.join(' ')}`.normalize('NFC').toLocaleLowerCase().includes(word)));
   });
   const homeNotes = createMemo(() => {
     const value = homeQuery().trim().toLocaleLowerCase();
-    return notes().filter(note => (visibilityFilter() === 'all' || (note.publication?.visibility ?? 'private') === visibilityFilter()) && (!homeTag() || tagNames(note).includes(homeTag().normalize('NFC'))) && `${note.title} ${note.tags.join(' ')}`.toLocaleLowerCase().includes(value));
+    const tag = homeTag().normalize('NFC');
+    const filter = visibilityFilter();
+    if (!value && !tag && filter === 'all') return notes();
+    return notes().filter(note => (filter === 'all' || (note.publication?.visibility ?? 'private') === filter)
+      && (!tag || tagNames(note).includes(tag))
+      && (!value || `${note.title} ${note.tags.join(' ')}`.toLocaleLowerCase().includes(value)));
   });
+  const visibleNotes = createMemo(() => mobile ? homeNotes().slice(0, homeLimit()) : homeNotes());
   const actions = createMemo<PaletteAction[]>(() => {
+    if (!palette() || screen() !== 'notes') return [];
     publishStatus();
     const value = query().trim();
     const result: PaletteAction[] = filtered().map(note => ({ id: note.path, label: note.title, detail: note.tags.join('  ') || note.excerpt || 'まだ、まっさらなノート', kind: 'note', run: () => openNote(note.path) }));
     const title = value && !value.startsWith('#') ? value : '';
-    let valid = true;
-    try { if (title) pagePath(title); } catch { valid = false; }
-    if (valid && (!title || !notes().some(note => note.path === pagePath(title)))) result.push({
+    let path: string | undefined;
+    try { if (title) path = pagePath(title); } catch { /* 作成できない名前でも検索結果を残す。 */ }
+    if (!title || (path && !notes().some(note => note.path === path))) result.push({
       id: 'new', label: title ? `「${title}」をつくる` : '新しいノート', detail: title ? 'Enter で書きはじめる' : '名前を入力して、Enter', kind: 'action', run: async () => {
         if (!title) { await newPage(); return; }
         await flush(); const path = await storage.createNote(title); await storage.saveNote(path, `# ${title}\n\n`); await openNote(path);
@@ -542,7 +568,12 @@ export default function App(props: { initialArticle?: string } = {}) {
     result.push({ id: 'settings', label: '設定', detail: '保存する場所と、端末間の同期', kind: 'action', run: showSettings });
     return result;
   });
-  createEffect(() => { query(); setSelected(0); });
+  const visibleActions = createMemo(() => mobile ? actions().slice(0, paletteLimit()) : actions());
+  createEffect(() => { query(); setSelected(0); setPaletteLimit(pageSize); });
+  createEffect(() => {
+    // キーボードで未表示の項目へ移動したときも aria-activedescendant の指す要素を用意する。
+    if (mobile && selected() >= paletteLimit()) setPaletteLimit(selected() + pageSize);
+  });
   createEffect(() => {
     if (palette()) {
       if (!dialog.open) dialog.showModal();
@@ -862,12 +893,14 @@ export default function App(props: { initialArticle?: string } = {}) {
     <input type="file" accept=".paper" hidden ref={paperFileInput} aria-label="Paper ファイルを選択" onChange={event => { const file = event.currentTarget.files?.[0]; event.currentTarget.value = ''; if (file) void importPaperFile(file).catch(error => report(String(error))); }} />
     <Show when={native && !mobile}><div class="native-title-region" data-tauri-drag-region /></Show>
     <section class="home-surface" hidden={!home()} aria-label="記事一覧">
-      <div class="home-scroll" ref={homeScroller}>
+      <div class="home-scroll" ref={homeScroller} onScroll={event => {
+        if (mobile && homeLimit() < homeNotes().length && nearEnd(event.currentTarget)) setHomeLimit(n => n + pageSize);
+      }}>
         <header class="home-heading"><h1><Show when={!homeTag()} fallback={homeTag()}><AnimatedWordmark active={home() && !palette()} /></Show></h1></header>
-        <div class="home-search"><input type="search" aria-label="記事を探す" placeholder="タイトル、タグで探す" value={homeQuery()} onInput={event => setHomeQuery(event.currentTarget.value)} /><Show when={homeQuery()}><button type="button" onClick={() => setHomeQuery('')}>すべて</button></Show></div>
-        <div class="publication-filters" role="group" aria-label="記事の公開範囲"><For each={[{ value: 'all' as const, label: 'すべて' }, { value: 'private' as const, label: '非公開' }, { value: 'public' as const, label: '公開' }]}>{filter => <button type="button" aria-pressed={visibilityFilter() === filter.value} onClick={() => setVisibilityFilter(filter.value)}>{filter.label}</button>}</For></div>
-        <div class="note-grid"><For each={homeNotes()}>{note => <article class="note-card" data-note-path={note.path} classList={{ 'is-swiping': swipedRow()?.path === note.path && swipedRow()!.dragging, 'is-revealed': swipedRow()?.path === note.path && swipedRow()!.offset < 0, 'is-delete-ready': swipedRow()?.path === note.path && swipedRow()!.full }} style={{ '--row-offset': `${swipedRow()?.path === note.path ? swipedRow()!.offset : 0}px` }}>
-          <Show when={mobile && !isPaperPath(note.path)}><button class="note-delete" type="button" aria-label={`${note.title}を削除`} tabindex={swipedRow()?.path === note.path ? 0 : -1} disabled={busy()} onClick={() => void deleteArticle(note.path)}>削除</button></Show>
+        <div class="home-search"><input type="search" aria-label="記事を探す" placeholder="タイトル、タグで探す" value={homeQuery()} onInput={event => { setHomeLimit(pageSize); setHomeQuery(event.currentTarget.value); }} /><Show when={homeQuery()}><button type="button" onClick={() => setHomeQuery('')}>すべて</button></Show></div>
+        <div class="publication-filters" role="group" aria-label="記事の公開範囲"><For each={[{ value: 'all' as const, label: 'すべて' }, { value: 'private' as const, label: '非公開' }, { value: 'public' as const, label: '公開' }]}>{filter => <button type="button" aria-pressed={visibilityFilter() === filter.value} onClick={() => { setHomeLimit(pageSize); setVisibilityFilter(filter.value); }}>{filter.label}</button>}</For></div>
+        <div class="note-grid"><For each={visibleNotes()}>{note => <article class="note-card" data-note-path={note.path} classList={{ 'is-swiping': rowSwipe(note.path)?.dragging, 'is-revealed': (rowSwipe(note.path)?.offset ?? 0) < 0, 'is-delete-ready': rowSwipe(note.path)?.full }} style={{ '--row-offset': `${rowSwipe(note.path)?.offset ?? 0}px` }}>
+          <Show when={mobile && !isPaperPath(note.path)}><button class="note-delete" type="button" aria-label={`${note.title}を削除`} tabindex={isSwiped(note.path) ? 0 : -1} disabled={busy()} onClick={() => void deleteArticle(note.path)}>削除</button></Show>
           <div class="note-card-content">
             <button class="note-title" data-preview-path={note.path} type="button" disabled={!ready() || busy()} onClick={event => activateNote(event, note.path)} onDblClick={() => { if (!mobile) { clearTimeout(clickTimer); void openArticleWindow(note.path); } }}>{note.title}</button>
             <div class="note-tags">
@@ -949,9 +982,11 @@ export default function App(props: { initialArticle?: string } = {}) {
               <Show when={articleMenuError()}><p class="settings-error" role="alert">{articleMenuError()}</p></Show>
             </section>
           </Show>
-          <div class="palette-results" id="note-options" role="listbox" aria-label="ノートとコマンド" aria-busy={busy()}>
+          <div class="palette-results" id="note-options" role="listbox" aria-label="ノートとコマンド" aria-busy={busy()} onScroll={event => {
+            if (mobile && paletteLimit() < actions().length && nearEnd(event.currentTarget)) setPaletteLimit(n => n + pageSize);
+          }}>
             <Show when={filtered().length === 0 && query()}><p class="empty-result">まだ、ここには何もありません。</p></Show>
-            <For each={actions()}>{(action, index) => <button type="button" role="option" id={`option-${index()}`} aria-selected={selected() === index()} class="palette-option" classList={{ 'is-action': action.kind === 'action', 'is-current': action.id === activePath() }} disabled={busy()} onPointerMove={() => setSelected(index())} onClick={() => void run(action)}>
+            <For each={visibleActions()}>{(action, index) => <button type="button" role="option" id={`option-${index()}`} aria-selected={isSelected(index())} aria-posinset={index() + 1} aria-setsize={actions().length} class="palette-option" classList={{ 'is-action': action.kind === 'action', 'is-current': action.id === activePath() }} disabled={busy()} onPointerMove={event => { if (event.pointerType !== 'touch') setSelected(index()); }} onClick={() => void run(action)}>
               <span class="option-name" data-preview-path={action.kind === 'note' ? action.id : undefined}>{action.label}</span><span class="option-detail">{action.detail}</span><span class="option-enter" aria-hidden="true">↵</span>
             </button>}</For>
           </div>

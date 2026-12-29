@@ -2,13 +2,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as actual from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import * as nativeFs from '@tauri-apps/plugin-fs';
 
 vi.mock('@tauri-apps/api/core', () => ({ isTauri: () => true, invoke: vi.fn() }));
 vi.mock('@tauri-apps/api/path', () => ({ join: async (...parts: string[]) => (await import('node:path')).join(...parts), appDataDir: async () => '/unused', appConfigDir: async () => '/unused' }));
 vi.mock('@tauri-apps/plugin-fs', async () => {
   const fs = await import('node:fs/promises');
   return {
-    exists: async (path: string) => fs.access(path).then(() => true, () => false),
+    exists: vi.fn(async (path: string) => fs.access(path).then(() => true, () => false)),
     mkdir: fs.mkdir, readFile: fs.readFile, writeFile: fs.writeFile, rename: fs.rename, remove: fs.unlink, stat: fs.stat,
     readDir: async (path: string) => (await fs.readdir(path, { withFileTypes: true })).map(entry => ({ name: entry.name, isFile: entry.isFile(), isDirectory: entry.isDirectory(), isSymlink: entry.isSymbolicLink() })),
   };
@@ -27,7 +28,9 @@ describe('ネイティブ FS アダプターの保存先', () => {
     const paths = Array.from({ length: 500 }, (_, i) => `記事-${i}.md`);
     await Promise.all(paths.map((path, i) => actual.writeFile(join(settings.folder, path), `# 記事 ${i}\n\n本文 [タグ]`)));
     const manager = new StorageManager(backend);
+    vi.mocked(nativeFs.exists).mockClear();
     await manager.initialize();
+    expect(vi.mocked(nativeFs.exists).mock.calls.filter(([path]) => String(path).endsWith('.md'))).toHaveLength(0);
     expect(await manager.listNotes()).toHaveLength(500);
     const read = vi.spyOn(backend, 'read');
     const countBodies = () => read.mock.calls.filter(([path]) => path.endsWith('.md')).length;
@@ -37,6 +40,13 @@ describe('ネイティブ FS アダプターの保存先', () => {
     await manager.refresh();
     await manager.listNotes();
     expect(countBodies()).toBe(0);
+  });
+  it('存在しないファイルだけを null とし、実在するパスの読み込み失敗を伝える', async () => {
+    const settings = config('Pictures');
+    const backend = await createBackend(settings);
+    expect(await backend.read('missing.md')).toBeNull();
+    await actual.mkdir(join(settings.folder, 'folder.md'));
+    await expect(backend.read('folder.md')).rejects.toThrow();
   });
   it('別フォルダの画像を実ファイルに保存し、.md に相対パスを書く', async () => {
     const settings = config('My Pictures');

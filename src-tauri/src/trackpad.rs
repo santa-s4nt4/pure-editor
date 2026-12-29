@@ -1,7 +1,7 @@
 #[cfg(target_os = "macos")]
 pub fn initialize(app: &tauri::App) {
     use objc2::{rc::Retained, runtime::AnyObject, MainThreadMarker};
-    use objc2_app_kit::{NSEvent, NSEventMask, NSEventModifierFlags, NSEventPhase};
+    use objc2_app_kit::{NSEvent, NSEventMask, NSEventModifierFlags, NSEventPhase, NSEventType};
     use std::{cell::RefCell, ptr::NonNull};
     use tauri::{Emitter, Manager};
     thread_local! { static MONITOR: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) }; }
@@ -10,11 +10,18 @@ pub fn initialize(app: &tauri::App) {
         // Local monitors run on AppKit's main thread. Keep the original event for normal scrolling.
         let event = unsafe { pointer.as_ref() };
         let Some(mtm) = MainThreadMarker::new() else { return pointer.as_ptr(); };
-        if !event.hasPreciseScrollingDeltas() { return pointer.as_ptr(); }
+        let magnify = event.r#type() == NSEventType::Magnify;
+        if !magnify && !event.hasPreciseScrollingDeltas() { return pointer.as_ptr(); }
         let Some(native) = event.window(mtm) else { return pointer.as_ptr(); };
         for window in handle.webview_windows().values() {
             if window.ns_window().ok() != Some(Retained::as_ptr(&native).cast_mut().cast()) { continue; }
             let point = event.locationInWindow();
+            if magnify {
+                let _ = window.emit_to(window.label(), "pure://trackpad-magnify", serde_json::json!({
+                    "delta": event.magnification(), "x": point.x, "yFromBottom": point.y
+                }));
+                break;
+            }
             let flags = event.modifierFlags();
             let _ = window.emit_to(window.label(), "pure://trackpad-scroll", serde_json::json!({
                 "deltaX": -event.scrollingDeltaX(), "deltaY": -event.scrollingDeltaY(), "deltaMode": 0,
@@ -30,7 +37,8 @@ pub fn initialize(app: &tauri::App) {
         }
         pointer.as_ptr()
     });
-    let monitor = unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::ScrollWheel, &block) };
+    let mask = NSEventMask::ScrollWheel | NSEventMask::Magnify;
+    let monitor = unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &block) };
     MONITOR.with(|slot| *slot.borrow_mut() = monitor);
 }
 #[cfg(not(target_os = "macos"))]

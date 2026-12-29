@@ -3,11 +3,12 @@ import { completionScrollbar } from './completion-scrollbar';
 import { ListTabWidget, hangingIndent, listLayout, listPrefixMeasurements } from './list-layout';
 import { tagCompletion } from './tag-completion';
 import { EditorState, EditorSelection, Prec, StateEffect, StateField, type Extension } from '@codemirror/state';
-import { Decoration, EditorView, WidgetType, drawSelection, dropCursor, keymap, placeholder, type DecorationSet } from '@codemirror/view';
+import { Decoration, EditorView, WidgetType, drawSelection, dropCursor, highlightActiveLine, keymap, placeholder, type DecorationSet } from '@codemirror/view';
 import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands';
 import { HighlightStyle, indentUnit, syntaxHighlighting } from '@codemirror/language';
 import { markdown } from '@codemirror/lang-markdown';
 import { tags } from '@lezer/highlight';
+import { parser } from '@lezer/markdown';
 import { invoke } from '@tauri-apps/api/core';
 import { protectedRanges, scanReferences, videoEmbed, type Reference } from './transformer';
 import { mobile, native, type StorageManager } from './storage';
@@ -223,34 +224,50 @@ const insertions = StateField.define<Map<string, number>>({
   },
 });
 
+// Cursor movement, touch hit testing and shortcuts all use the same document snapshot.
+function analyzeDocument(state: EditorState) {
+  const text = state.doc.toString();
+  const tree = parser.parse(text);
+  const excluded = protectedRanges(text, false, tree);
+  const references = scanReferences(text, tree);
+  return { text, excluded, references, byStart: new Map(references.map(ref => [ref.from, ref])) };
+}
+const documentInfo = StateField.define<ReturnType<typeof analyzeDocument>>({
+  create: analyzeDocument,
+  update: (info, tr) => tr.docChanged ? analyzeDocument(tr.state) : info,
+});
+const bulletMarker = Decoration.replace({ widget: new BulletWidget() });
+
 function mediaExtension(storage: StorageManager, onReference: EditorOptions['onReference']): Extension {
   const decorate = (state: EditorState): DecorationSet => {
-    const text = state.doc.toString();
-    const excluded = protectedRanges(text, false);
+    const { text, excluded, references, byStart } = state.field(documentInfo);
     const decorations: { from: number; to: number; decoration: Decoration }[] = [];
-    const activeLine = (number: number) => state.selection.ranges.some(range =>
-      number >= state.doc.lineAt(range.from).number && number <= state.doc.lineAt(range.to).number);
+    const intersectsSelection = ({ from, to }: { from: number; to: number }) =>
+      state.selection.ranges.some(range => range.from <= to && range.to >= from);
     const hiddenMedia: { from: number; to: number }[] = [];
-    const references = scanReferences(text);
-    const byStart = new Map(references.map(ref => [ref.from, ref]));
     for (const table of state.field(markdownTables)) {
       let previous = state.doc.lineAt(table.from).number - 1;
       if (previous > 0 && !state.doc.line(previous).text.trim()) previous--;
       const caption = previous > 0 ? state.doc.line(previous) : undefined;
       const title = caption && /^\*\*(.+?)\*\*$/.exec(caption.text);
-      if (caption && title && (!activeLine(previous) || state.readOnly)) {
+      if (caption && title && (!intersectsSelection(caption) || state.readOnly)) {
         for (const from of [caption.from, caption.to - 2]) decorations.push({ from, to: from + 2, decoration: Decoration.replace({}) });
       }
-      if (!state.readOnly && state.selection.ranges.some(range => range.from <= table.to && range.to >= table.from)) continue;
+      if (!state.readOnly && intersectsSelection(table)) continue;
       hiddenMedia.push({ from: table.from, to: table.to });
       const widget = new TableWidget(table, state.doc, title?.[1] ?? '', byStart, onReference);
       decorations.push({ from: table.from, to: table.to, decoration: Decoration.replace({ widget, block: true, inclusive: false }) });
     }
-    let hasTitle = false;
+    let hasTitle = false, protectedIndex = 0, tableIndex = 0;
+    const tableCount = hiddenMedia.length;
+    // Lines, tables and literal ranges are ordered. Advance each cursor once per range.
     for (let number = 1; number <= state.doc.lines; number++) {
       const line = state.doc.line(number);
-      if (hiddenMedia.some(range => range.from <= line.from && range.to >= line.to)) continue;
-      if (excluded.some(range => range.from <= line.from && range.to > line.from && !text.slice(range.from, range.to).startsWith('!['))) continue;
+      while (tableIndex < tableCount && hiddenMedia[tableIndex].to < line.from) tableIndex++;
+      if (tableIndex < tableCount && hiddenMedia[tableIndex].from <= line.from && hiddenMedia[tableIndex].to >= line.to) continue;
+      while (protectedIndex < excluded.length && excluded[protectedIndex].to <= line.from) protectedIndex++;
+      const literal = excluded[protectedIndex];
+      if (literal && literal.from <= line.from && !text.startsWith('![', literal.from)) continue;
       const heading = /^( {0,3})(#{1,6})\s+/.exec(line.text);
       if (/^\s*---\s*$/.test(line.text)) {
         decorations.push({ from: line.from, to: line.to, decoration: Decoration.replace({ widget: new RuleWidget(), block: true }) });
@@ -258,7 +275,7 @@ function mediaExtension(storage: StorageManager, onReference: EditorOptions['onR
       }
       const task = /^(\s*(?:[-+*]|\d+[.)])\s+)\[([ xX])\]\s+/.exec(line.text);
       const media = mediaLine(line.text);
-      const active = activeLine(number);
+      const active = intersectsSelection(line);
       const layout = !heading ? listLayout(line.text) : null;
       if (layout) {
         decorations.push({ from: line.from, to: line.from, decoration: Decoration.line({ class: 'cm-hanging-list', attributes: { style: `--list-wrap-indent: ${hangingIndent(layout)}` } }) });
@@ -273,7 +290,7 @@ function mediaExtension(storage: StorageManager, onReference: EditorOptions['onR
         }
       } else if (!media || active) {
         const bullet = /^(\s*)[-+*]\s+/.exec(line.text);
-        if (bullet) decorations.push({ from: line.from + bullet[1].length, to: line.from + bullet[0].length, decoration: Decoration.replace({ widget: new BulletWidget() }) });
+        if (bullet) decorations.push({ from: line.from + bullet[1].length, to: line.from + bullet[0].length, decoration: bulletMarker });
       }
       if (heading) {
         const title = !hasTitle && heading[2].length === 1;
@@ -289,11 +306,16 @@ function mediaExtension(storage: StorageManager, onReference: EditorOptions['onR
         if (!active) hiddenMedia.push({ from: line.from, to: line.to });
       }
     }
+    if (tableCount && tableCount < hiddenMedia.length) hiddenMedia.sort((a, b) => a.from - b.from);
+    let hiddenIndex = 0, sourceLine = -1;
     for (const ref of references) {
-      if (hiddenMedia.some(range => ref.from >= range.from && ref.to <= range.to)) continue;
-      if (activeLine(state.doc.lineAt(ref.from).number)) {
-        const line = state.doc.lineAt(ref.from);
-        if (!decorations.some(item => item.from === line.from && item.decoration.spec.class === 'cm-reference-source')) decorations.push({ from: line.from, to: line.from, decoration: Decoration.line({ class: 'cm-reference-source' }) });
+      while (hiddenIndex < hiddenMedia.length && hiddenMedia[hiddenIndex].to <= ref.from) hiddenIndex++;
+      const hidden = hiddenMedia[hiddenIndex];
+      if (hidden && ref.from >= hidden.from && ref.to <= hidden.to) continue;
+      const line = state.doc.lineAt(ref.from);
+      if (intersectsSelection(line)) {
+        if (sourceLine !== line.from) decorations.push({ from: line.from, to: line.from, decoration: Decoration.line({ class: 'cm-reference-source' }) });
+        sourceLine = line.from;
         continue;
       }
       const from = ref.contentFrom ?? ref.from + 1;
@@ -306,7 +328,16 @@ function mediaExtension(storage: StorageManager, onReference: EditorOptions['onR
   };
   return StateField.define<DecorationSet>({
     create: decorate,
-    update: (value, transaction) => transaction.docChanged || transaction.selection ? decorate(transaction.state) : value,
+    update(value, tr) {
+      if (tr.docChanged) return decorate(tr.state);
+      if (!tr.selection) return value;
+      // An ordinary caret move within one line cannot change the revealed source.
+      const previous = tr.startState.selection.main, next = tr.selection.main;
+      if (previous.empty && next.empty && tr.startState.selection.ranges.length === 1 && tr.selection.ranges.length === 1
+          && !tr.state.field(markdownTables).length
+          && tr.state.doc.lineAt(previous.head).number === tr.state.doc.lineAt(next.head).number) return value;
+      return decorate(tr.state);
+    },
     provide: field => EditorView.decorations.from(field),
   });
 }
@@ -323,7 +354,7 @@ export function createEditor(options: EditorOptions): { view: EditorView; destro
     const element = target instanceof Element ? target.closest('[data-reference]') : null;
     if (!element) return;
     const bounds = [...element.getClientRects()].find(rect => x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom);
-    const reference = scanReferences(editor.state.doc.toString()).find(ref => ref.from === Number(element.getAttribute('data-reference')));
+    const reference = editor.state.field(documentInfo).byStart.get(Number(element.getAttribute('data-reference')));
     if (bounds && reference) clickedReference = { reference, bounds };
   };
   const activateReference = (x: number, y: number, editor: EditorView) => {
@@ -338,7 +369,7 @@ export function createEditor(options: EditorOptions): { view: EditorView; destro
     const number = line.number + direction;
     if (number < 1 || number > editor.state.doc.lines) return false;
     const next = editor.state.doc.line(number);
-    const excluded = protectedRanges(editor.state.doc.toString(), false);
+    const excluded = editor.state.field(documentInfo).excluded;
     const sourceMedia = (source: typeof line) => excluded.some(range => range.from <= source.from && range.to > source.from && !editor.state.doc.sliceString(range.from, range.from + 2).startsWith('![')) ? null : mediaLine(source.text);
     const media = sourceMedia(next);
     const currentMedia = sourceMedia(line);
@@ -358,7 +389,7 @@ export function createEditor(options: EditorOptions): { view: EditorView; destro
     if (disposed || !editor.state.selection.main.empty) return;
     const cursor = editor.state.selection.main.head;
     const line = editor.state.doc.lineAt(cursor);
-    if (protectedRanges(editor.state.doc.toString(), false).some(range => line.from >= range.from && line.from < range.to)) return;
+    if (editor.state.field(documentInfo).excluded.some(range => line.from >= range.from && line.from < range.to)) return;
     const before = editor.state.doc.sliceString(line.from, cursor);
     const checkbox = /^(\s*(?:[-+*]|\d+[.)])\s+)?\[\][ \t]+$/.exec(before);
     if (checkbox) {
@@ -418,9 +449,9 @@ export function createEditor(options: EditorOptions): { view: EditorView; destro
         completionScrollbar, listPrefixMeasurements,
         Prec.highest(keymap.of(completionKeymap)),
         EditorState.phrases.of({ Completions: 'タグの候補' }),
-        history(), markdown(), syntaxHighlighting(highlighting), EditorView.lineWrapping, drawSelection(), dropCursor(),
+        history(), markdown(), syntaxHighlighting(highlighting), EditorView.lineWrapping, drawSelection(), highlightActiveLine(), dropCursor(),
         EditorView.scrollMargins.of(() => ({ top: 56, bottom: 24 })),
-        placeholder('ただ、書く。'), markdownTables, mediaExtension(options.storage, options.onReference), insertions, indentUnit.of('   '),
+        placeholder('ただ、書く。'), markdownTables, documentInfo, mediaExtension(options.storage, options.onReference), insertions, indentUnit.of('   '),
         EditorView.contentAttributes.of({ 'aria-label': 'ノート本文', 'aria-multiline': 'true', spellcheck: 'false', autocapitalize: 'off', autocorrect: 'off' }),
         keymap.of([
           { key: 'ArrowUp', run: editor => enterMedia(editor, -1), shift: editor => enterMedia(editor, -1, true) },
@@ -438,7 +469,7 @@ export function createEditor(options: EditorOptions): { view: EditorView; destro
           }
           if (text === ' ' && from === to) {
             const line = editor.state.doc.lineAt(from);
-            if (protectedRanges(editor.state.doc.toString(), false).some(range => line.from >= range.from && line.from < range.to)) return false;
+            if (editor.state.field(documentInfo).excluded.some(range => line.from >= range.from && line.from < range.to)) return false;
             const before = editor.state.doc.sliceString(line.from, from);
             if (before === '---') {
               const blank = line.number > 1 && editor.state.doc.line(line.number - 1).text.trim() ? '\n' : '';
@@ -453,7 +484,7 @@ export function createEditor(options: EditorOptions): { view: EditorView; destro
           }
           return false;
         }),
-        EditorView.updateListener.of(update => { if (update.docChanged) options.onChange(update.state.doc.toString()); }),
+        EditorView.updateListener.of(update => { if (update.docChanged) options.onChange(update.state.field(documentInfo).text); }),
         EditorView.domEventHandlers({
           compositionend(_event, editor) { setTimeout(() => applyCommittedShortcut(editor), 0); return false; },
           touchstart(event, editor) {

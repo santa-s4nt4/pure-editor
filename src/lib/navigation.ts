@@ -1,4 +1,4 @@
-export interface Visit { kind: 'home' | 'note'; path?: string; tag?: string; query?: string; anchor?: number; head?: number; scroll?: number }
+export interface Visit { kind: 'home' | 'note'; path?: string; tag?: string; query?: string; anchor?: number; head?: number; scroll?: number; limit?: number }
 const key = (visit: Visit) => `${visit.kind}:${visit.path ?? ''}:${visit.tag ?? ''}`;
 
 export class NavigationHistory {

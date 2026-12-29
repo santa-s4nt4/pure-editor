@@ -99,8 +99,14 @@ class NativeBackend implements LocalBackend {
   }
   async read(path: string) {
     const full = this.full(path);
-    if (!await fs.exists(full)) return null;
-    const bytes = await fs.readFile(full);
+    // A scan already found the file. Avoid a second native round trip for
+    // every article and image, but never treat an unreadable file as deleted.
+    let bytes: Uint8Array;
+    try { bytes = await fs.readFile(full); }
+    catch (error) {
+      if (await fs.exists(full)) throw error;
+      return null;
+    }
     return path.endsWith('.md') ? encoder.encode(diskImagePaths(decoder.decode(bytes), path, this.root, this.images, false)) : bytes;
   }
   async write(path: string, bytes: Uint8Array) {
@@ -319,24 +325,43 @@ export class StorageManager {
   setPaperNotebook(paper: PaperNotebook) { this.paper = paper; }
   private manifest = emptyManifest();
   private aliases: Record<string, string> = Object.create(null);
-  resolvePath(path: string): string {
-    if (this.manifest.files[path] && !this.manifest.files[path].deleted && !this.aliases[path]) return path;
-    const seen = new Set<string>();
-    while (!seen.has(path.normalize('NFC'))) {
-      const next = this.aliases[path] ?? Object.entries(this.aliases).find(([from]) => from.normalize('NFC') === path.normalize('NFC'))?.[1];
-      if (!next) break;
-      seen.add(path.normalize('NFC')); path = next;
-    }
-    const active = Object.entries(this.manifest.files).filter(([, entry]) => !entry.deleted).map(([name]) => name);
-    const equivalent = active.find(name => name.normalize('NFC') === path.normalize('NFC'));
-    if (equivalent) return equivalent;
-    // Rename maps are local to a device. A rename received through R2 can leave
-    // an old link/history entry behind; the stable note ID still identifies it.
-    const id = noteId(path);
-    const matches = id ? active.filter(name => noteId(name) === id) : [];
-    if (matches.length === 1) return matches[0];
-    return path;
+  // Build fallback indexes only when a link needs them. Keep them local to
+  // one operation so another window or an R2 rename can't leave stale entries.
+  private pathResolver() {
+    const files = this.manifest.files, aliases = this.aliases;
+    let aliasKeys: Map<string, string> | undefined;
+    const names = new Map<string, string>();
+    const ids = new Map<string, string | null>();
+    return (path: string) => {
+      if (files[path] && !files[path].deleted && !aliases[path]) return path;
+      if (!aliasKeys) {
+        aliasKeys = new Map();
+        for (const from of Object.keys(aliases)) {
+          const key = from.normalize('NFC');
+          if (!aliasKeys.has(key)) aliasKeys.set(key, from);
+        }
+        for (const name of Object.keys(files)) {
+          if (files[name].deleted) continue;
+          const key = name.normalize('NFC');
+          if (!names.has(key)) names.set(key, name);
+          const id = noteId(name);
+          // Old links received over R2 can use the stable ID only if unique.
+          if (id) ids.set(id, ids.has(id) ? null : name);
+        }
+      }
+      const seen = new Set<string>();
+      let key = path.normalize('NFC');
+      while (!seen.has(key)) {
+        const next = aliases[path] ?? aliases[aliasKeys.get(key) ?? ''];
+        if (!next) break;
+        seen.add(key);
+        path = next;
+        key = path.normalize('NFC');
+      }
+      return names.get(key) ?? ids.get(noteId(path) ?? '') ?? path;
+    };
   }
+  resolvePath(path: string): string { return this.pathResolver()(path); }
   get renamedPaths() { return { ...this.aliases }; }
   private bases: Record<string, string> = Object.create(null);
   private queue: Promise<unknown> = Promise.resolve();
@@ -462,6 +487,7 @@ export class StorageManager {
         /\.md$/i.test(path) && !entry.deleted && this.noteCache.get(path)?.hash !== entry.sha256)
         ? await this.scanFiles() : false;
       const notes: Note[] = [];
+      const resolve = this.pathResolver();
       for (const [path, entry] of Object.entries(this.manifest.files)) {
         const cached = this.noteCache.get(path);
         if (entry.deleted || !cached) continue;
@@ -469,7 +495,7 @@ export class StorageManager {
         if (!cached.links.length) { notes.push(cached.note); continue; }
         const tags = new Set(cached.note.tags);
         for (const link of cached.links) {
-          const title = this.noteCache.get(this.resolvePath(link.path))?.note.title;
+          const title = this.noteCache.get(resolve(link.path))?.note.title;
           if (title?.normalize('NFC') === link.label.normalize('NFC')) tags.add(link.label);
         }
         const resolved = [...tags];
@@ -487,9 +513,10 @@ export class StorageManager {
     const body = publicationDocument(text).body;
     const missing = new Set<string>();
     const titles = new Map<string, string>();
+    const resolve = this.pathResolver();
     const convert = () => fromMarkdown(body, (label, target) => {
       if (!localMarkdownLink(target)) return false;
-      const path = this.resolvePath(target);
+      const path = resolve(target);
       const entry = this.manifest.files[path];
       if (!entry || entry.deleted) return false;
       if (titles.has(path)) return titles.get(path) === label.normalize('NFC');
@@ -666,8 +693,9 @@ export class StorageManager {
     // Preserve originals and finish every destination before removing any source.
     for (const item of writes) await this.backend.write(`${backup}/${item.from}`, item.before);
     for (const item of writes) await this.backend.write(item.to, item.bytes);
+    const resolve = this.pathResolver();
     for (const alias of Object.keys(this.aliases)) {
-      const next = moves.get(this.resolvePath(alias));
+      const next = moves.get(resolve(alias));
       if (next) this.aliases[alias] = next;
     }
     for (const [from, to] of moves) {

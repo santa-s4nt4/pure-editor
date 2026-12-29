@@ -36,24 +36,28 @@ export class ListTabWidget extends WidgetType {
 export const listPrefixMeasurements = ViewPlugin.fromClass(class {
   private measure: HTMLDivElement;
   private widths = new Map<string, number>();
+  private prefixes = new Set<string>();
   private disposed = false;
   constructor(private view: EditorView) {
     this.measure = document.createElement('div'); this.measure.className = 'cm-list-prefix-measure';
     this.measure.setAttribute('aria-hidden', 'true'); view.dom.append(this.measure);
     this.schedule();
-    void document.fonts.ready.then(() => { if (!this.disposed) this.schedule(); });
+    void document.fonts.ready.then(() => this.schedule(true));
   }
-  update(update: ViewUpdate) { if (update.docChanged || update.viewportChanged || update.geometryChanged) this.schedule(); }
-  private schedule() {
+  update(update: ViewUpdate) { if (update.docChanged || update.viewportChanged || update.geometryChanged) this.schedule(update.geometryChanged); }
+  private schedule(force = false) {
     if (this.disposed) return;
     const prefixes = new Set<string>();
     for (const range of this.view.visibleRanges) {
       const last = this.view.state.doc.lineAt(range.to).number;
       for (let number = this.view.state.doc.lineAt(range.from).number; number <= last; number++) {
-        const layout = listLayout(this.view.state.doc.line(number).text);
-        if (layout) { prefixes.add(layout.prefix); prefixes.add(/^[ \t]*/.exec(this.view.state.doc.line(number).text)![0]); }
+        const text = this.view.state.doc.line(number).text;
+        const layout = listLayout(text);
+        if (layout) { prefixes.add(layout.prefix); prefixes.add(/^[ \t]*/.exec(text)![0]); }
       }
     }
+    if (!force && prefixes.size === this.prefixes.size && [...prefixes].every(prefix => this.prefixes.has(prefix))) return;
+    this.prefixes = prefixes;
     const samples = [...prefixes].map(prefix => {
       const span = document.createElement('span'); span.textContent = prefix; return { prefix, span };
     });

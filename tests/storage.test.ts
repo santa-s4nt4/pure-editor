@@ -481,3 +481,19 @@ it('読み込んだ Markdown のタイトルリンクは、リンク先の作成
   await manager.refresh();
   expect((await index()).tags).toEqual(['別名']);
 });
+
+it('複数のリンクを Unicode と固有 ID で解決し、同じ ID の記事が追加されたら曖昧なリンクを解決しない', async () => {
+  const { manager, backend } = await setup();
+  const id = 'a'.repeat(32);
+  const nfd = encodeURIComponent('デザイン.md'.normalize('NFD'));
+  const old = `old--${id}.md`;
+  await backend.write('デザイン.md', encode('# 表示'));
+  await backend.write(`new--${id}.md`, encode('# 新しい名前'));
+  await backend.write('index.md', encode(`[表示](${nfd}) [新しい名前](${old})`));
+  const index = async () => (await manager.listNotes()).find(note => note.path === 'index.md')!;
+  expect((await index()).tags).toEqual(['表示', '新しい名前']);
+  expect(await manager.readNote('index.md')).toBe('[表示] [新しい名前]');
+  await backend.write(`duplicate--${id}.md`, encode('# 他の記事'));
+  expect((await index()).tags).toEqual(['表示']);
+  expect(await manager.readNote('index.md')).toBe(`[表示] [新しい名前](${old})`);
+});

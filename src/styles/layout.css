@@ -66,7 +66,14 @@ button:disabled { cursor: wait; opacity: 0.5; }
   }
   & .cm-line { padding-inline: 0; }
   & :is(.cm-content, .cm-line) { user-select: text; -webkit-user-select: text; }
-  & .cm-cursor { border-inline-start: 0.065rem solid var(--text-ink); }
+  /* 空の箇条書きでは CodeMirror のカーソル領域が行全体になる。中心に文字サイズの線だけを描く。 */
+  & .cm-cursor {
+    border: 0;
+    &::before {
+      content: ''; position: absolute; inset-inline-start: 0; inset-block-start: 50%; transform: translateY(-50%);
+      block-size: 1em; border-inline-start: 0.065rem solid var(--text-ink);
+    }
+  }
   & .cm-activeLine { background: transparent; }
   & .cm-gutters { display: none; }
 }
@@ -91,20 +98,20 @@ button:disabled { cursor: wait; opacity: 0.5; }
   margin: auto; padding: 0; border: 0; background: transparent; overflow: auto;
   overscroll-behavior: contain; scrollbar-width: none;
   &[open] { display: flex; }
-  &::backdrop { background: rgb(0 0 0 / 84%); }
+  &::backdrop { background: color-mix(in srgb, var(--paper) 68%, transparent); }
   &::-webkit-scrollbar { display: none; }
   & .image-zoom {
     flex: none; margin: auto; padding: 0; cursor: zoom-in;
-    inline-size: min(92vw, 88dvh * var(--aspect));
+    inline-size: calc(min(92vw, 88dvh * var(--aspect)) * var(--zoom));
     user-select: none; -webkit-user-select: none;
     &:focus { outline-offset: -2px; }
-    &.is-zoomed { inline-size: min(184vw, 176dvh * var(--aspect)); cursor: zoom-out; }
+    &.is-zoomed { cursor: zoom-out; }
     &.is-zoomed:active { cursor: grabbing; }
   }
   & img { display: block; inline-size: 100%; block-size: auto; }
   & .image-close {
     position: fixed; inset-block-start: max(.25rem, env(safe-area-inset-top)); inset-inline-end: .5rem;
-    inline-size: 2.75rem; block-size: 2.75rem; padding: 0; color: white; font: 1.5rem/1 sans-serif;
+    inline-size: 2.75rem; block-size: 2.75rem; padding: 0; color: var(--text-ink); background: var(--paper); border-radius: 50%; font: 1.5rem/1 sans-serif;
   }
 }
 .cm-rule { position: relative; inline-size: 100%; block-size: 2.8em; }
@@ -246,7 +253,8 @@ button:disabled { cursor: wait; opacity: 0.5; }
   .palette-top-actions { gap: .55em; }
   .palette-top-actions > button { min-inline-size: 2.75rem; min-block-size: 2.75rem; }
   .note-card { position: relative; overflow: hidden; border-radius: .2rem; }
-  .note-card-content { position: relative; min-block-size: 3.5rem; padding-block: .4rem; background: var(--paper); transform: translate3d(var(--row-offset, 0px), 0, 0); transition: transform var(--motion-duration) var(--motion-easing); touch-action: pan-y pinch-zoom; }
+  .note-card-content { position: relative; min-block-size: 3.5rem; padding-block: .4rem; background: var(--paper); transition: transform var(--motion-duration) var(--motion-easing); touch-action: pan-y pinch-zoom; }
+  .note-card:is(.is-swiping, .is-revealed) .note-card-content { transform: translate3d(var(--row-offset, 0px), 0, 0); }
   .note-card.is-swiping .note-card-content { transition: none; }
   .note-delete { position: absolute; inset-block: 0; inset-inline-end: 0; inline-size: max(4.75rem, calc(-1 * var(--row-offset, 0px))); padding-inline: 1rem; background: light-dark(#bc514b, #a34a47); color: #fff; font-size: .88em; text-align: end; visibility: hidden; }
   .note-card.is-revealed .note-delete { visibility: visible; }

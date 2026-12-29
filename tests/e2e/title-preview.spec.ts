@@ -112,6 +112,18 @@ test('記事の画像を拡大し、画像の外や Esc で閉じても記事の
   const photo = viewer.locator('img');
   if (isMobile) await original.tap(); else await original.click();
   await expect(viewer).toBeVisible();
+  for (const colorScheme of ['light', 'dark'] as const) {
+    await page.emulateMedia({ colorScheme });
+    const [red, green, blue, alpha] = await viewer.evaluate(el => {
+      const ctx = document.createElement('canvas').getContext('2d')!;
+      ctx.fillStyle = getComputedStyle(el, '::backdrop').backgroundColor;
+      ctx.fillRect(0, 0, 1, 1);
+      return Array.from(ctx.getImageData(0, 0, 1, 1).data);
+    });
+    const paper = colorScheme === 'light' ? [255, 255, 255] : [70, 71, 75];
+    [red, green, blue].forEach((channel, i) => expect(Math.abs(channel - paper[i])).toBeLessThanOrEqual(2));
+    expect(alpha / 255).toBeCloseTo(0.68, 2);
+  }
   await expect(photo).toHaveJSProperty('naturalWidth', 640);
   const fit = (await photo.boundingBox())!;
   expect(fit.width).toBeGreaterThan(width);
@@ -134,4 +146,45 @@ test('記事の画像を拡大し、画像の外や Esc で閉じても記事の
   await page.keyboard.press('Escape');
   await expect(viewer).toHaveCount(0);
   await expect(original).toBeVisible();
+});
+
+test('ピンチの中心を保って画像だけを拡大縮小し、閉じると操作を解放する', async ({ page, isMobile }) => {
+  test.skip(isMobile, 'Mac のトラックパッド操作');
+  await seed(page);
+  await page.getByRole('button', { name: '写真', exact: true }).click();
+  const original = page.locator('.cm-embed-image img');
+  await expect(original).toHaveJSProperty('naturalWidth', 640);
+  const width = (await original.boundingBox())!.width;
+  await original.click();
+  const photo = page.locator('.image-viewer img');
+  await expect(photo).toBeVisible();
+  const fit = (await photo.boundingBox())!;
+  const point = { clientX: fit.x + fit.width * 0.35, clientY: fit.y + fit.height * 0.45 };
+  const gesture = (type: string, scale: number) => photo.evaluate((el, params) => {
+    const event = new Event(params.type, { cancelable: true, bubbles: true });
+    return !el.dispatchEvent(Object.assign(event, params.point, { scale: params.scale }));
+  }, { type, scale, point });
+  const wheel = (deltaY: number) => page.evaluate(({ deltaY, point }) => !window.dispatchEvent(
+    new WheelEvent('wheel', { ...point, deltaY, ctrlKey: true, cancelable: true })
+  ), { deltaY, point });
+  expect(await gesture('gesturestart', 1)).toBe(true);
+  expect(await gesture('gesturechange', 1.5)).toBe(true);
+  expect(await gesture('gesturechange', 2.25)).toBe(true);
+  expect(await gesture('gestureend', 2.25)).toBe(true);
+  const zoomed = (await photo.boundingBox())!;
+  expect(zoomed.width / fit.width).toBeCloseTo(2.25, 2);
+  expect((point.clientX - zoomed.x) / zoomed.width).toBeCloseTo(0.35, 2);
+  expect((point.clientY - zoomed.y) / zoomed.height).toBeCloseTo(0.45, 2);
+  await gesture('gesturestart', 1);
+  await gesture('gesturechange', 0.8);
+  await gesture('gestureend', 0.8);
+  expect((await photo.boundingBox())!.width / fit.width).toBeCloseTo(1.8, 2);
+  expect(await wheel(-500)).toBe(true);
+  expect((await photo.boundingBox())!.width / fit.width).toBeCloseTo(6, 2);
+  expect(await wheel(500)).toBe(true);
+  expect((await photo.boundingBox())!.width / fit.width).toBeCloseTo(1, 2);
+  await page.keyboard.press('Escape');
+  await expect(photo).toHaveCount(0);
+  expect(await wheel(-50)).toBe(false);
+  expect((await original.boundingBox())!.width).toBeCloseTo(width);
 });

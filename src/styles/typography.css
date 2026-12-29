@@ -56,9 +56,9 @@ body { color: var(--text-ink); }
   & .cm-line { text-wrap: stable; overflow-wrap: anywhere; }
   & .cm-placeholder { color: var(--text-faint); }
   & :is(.cm-heading-1, .cm-heading-2, .cm-heading-3) { font-size: inherit; }
-  & .cm-heading-level-1 { font-size: var(--heading-1-size); }
-  & .cm-heading-level-2 { font-size: var(--heading-2-size); }
-  & .cm-heading-level-3 { font-size: var(--heading-3-size); }
+  & .cm-heading-level-1, &:has(.cm-activeLine.cm-heading-level-1) .cm-cursor { font-size: var(--heading-1-size); }
+  & .cm-heading-level-2, &:has(.cm-activeLine.cm-heading-level-2) .cm-cursor { font-size: var(--heading-2-size); }
+  & .cm-heading-level-3, &:has(.cm-activeLine.cm-heading-level-3) .cm-cursor { font-size: var(--heading-3-size); }
   & :is(.cm-heading-1, .cm-heading-2, .cm-heading-3) { text-wrap: balance; }
   & .cm-strong { font-weight: 600; }
   & .cm-emphasis { font-style: italic; }

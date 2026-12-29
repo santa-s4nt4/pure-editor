@@ -7,23 +7,23 @@ export interface Reference extends TextRange { kind: 'page' | 'url' | 'tag'; val
 const literalNodes = new Set(['FencedCode', 'CodeBlock', 'InlineCode', 'HTMLBlock', 'HTMLTag', 'CommentBlock', 'ProcessingInstruction']);
 
 /** Markdown パーサーを共用し、変換・装飾・タグ索引でコードの扱いを揃える。 */
-export function protectedRanges(text: string, includeLinks = true): TextRange[] {
+export function protectedRanges(text: string, includeLinks = true, tree = parser.parse(text)): TextRange[] {
   const ranges: TextRange[] = [];
-  const tree = parser.parse(text);
   const definitions = new Set<string>();
-  tree.iterate({ enter(node) {
+  if (includeLinks && text.includes(']:')) tree.iterate({ enter(node) {
     if (node.name === 'LinkReference') {
       const match = /^\[([^\]\n]+)\]:/.exec(text.slice(node.from, node.to));
       if (match) definitions.add(match[1].trim().replace(/\s+/g, ' ').toLocaleLowerCase());
     }
   } });
   tree.iterate({ enter(node) {
-    const source = node.name === 'Link' ? text.slice(node.from, node.to) : '';
-    const actualLink = node.name === 'Link' && (/\]\s*[([]/.test(source) || definitions.has(source.slice(1, -1).trim().replace(/\s+/g, ' ').toLocaleLowerCase()));
-    if (literalNodes.has(node.name) || node.name === 'Image' || node.name === 'LinkReference' || (includeLinks && actualLink)) {
-      ranges.push({ from: node.from, to: node.to });
-      return false;
-    }
+    if (includeLinks && node.name === 'Link') {
+      const source = text.slice(node.from, node.to);
+      const explicitLink = /\]\s*[([]/.test(source);
+      if (!explicitLink && (!definitions.size || !definitions.has(source.slice(1, -1).trim().replace(/\s+/g, ' ').toLocaleLowerCase()))) return;
+    } else if (!literalNodes.has(node.name) && node.name !== 'Image' && node.name !== 'LinkReference') return;
+    ranges.push({ from: node.from, to: node.to });
+    return false;
   } });
   return ranges;
 }
@@ -35,6 +35,7 @@ function escaped(text: string, at: number): boolean {
 }
 
 export function isExternalUrl(value: string): boolean {
+  if (!/^https?:/i.test(value)) return false;
   try { const url = new URL(value); return ['https:', 'http:'].includes(url.protocol) && !/\s/.test(value); }
   catch { return false; }
 }
@@ -47,16 +48,18 @@ export function pagePath(name: string): string {
   return `${path}.md`;
 }
 
-export function scanReferences(text: string): Reference[] {
+export function scanReferences(text: string, tree?: ReturnType<typeof parser.parse>): Reference[] {
   if (!text.includes('[')) return [];
-  const protectedText = protectedRanges(text);
-  const allowed = (from: number, to: number) => !protectedText.some(r => from < r.to && to > r.from);
+  const protectedText = protectedRanges(text, true, tree);
+  // Both the syntax ranges and bracket matches are in source order.
+  let blocked = 0;
   const refs: Reference[] = [];
   const brackets = /\[([^\[\]\n]+)\]/g;
   for (const match of text.matchAll(brackets)) {
     const from = match.index;
     const to = from + match[0].length;
-    if (!allowed(from, to) || escaped(text, from) || text[from - 1] === '!' || /[([\]:]/.test(text[to] || '\0')) continue;
+    while (blocked < protectedText.length && protectedText[blocked].to <= from) blocked++;
+    if ((blocked < protectedText.length && protectedText[blocked].from < to) || escaped(text, from) || text[from - 1] === '!' || /[([\]:]/.test(text[to] || '\0')) continue;
     const value = match[1].trim();
     if (!value) continue;
     const before = text.slice(text.lastIndexOf('\n', from - 1) + 1, from);
@@ -72,7 +75,7 @@ export function scanReferences(text: string): Reference[] {
     } else if (isExternalUrl(value)) refs.push({ kind: 'url', value, contentFrom: valueFrom, contentTo: valueFrom + value.length, from, to });
     else refs.push({ kind: 'tag', value, contentFrom: from + 1, contentTo: to - 1, from, to });
   }
-  return refs.sort((a, b) => a.from - b.from);
+  return refs;
 }
 
 function replaceRanges(text: string, edits: (TextRange & { text: string })[]): string {
@@ -93,8 +96,9 @@ export function toMarkdown(text: string, _resolvePath: (name: string) => string 
 export function fromMarkdown(text: string, resolveInternal?: (label: string, target: string) => boolean): string {
   if (!text.includes('](')) return text;
   const edits: (TextRange & { text: string })[] = [];
-  const blocked = protectedRanges(text, false);
-  parser.parse(text).iterate({ enter(node) {
+  const tree = parser.parse(text);
+  const blocked = protectedRanges(text, false, tree);
+  tree.iterate({ enter(node) {
     if (node.name !== 'Link' || blocked.some(r => node.from >= r.from && node.from < r.to)) return;
     // タイトル付き・別名付き・参照形式のリンクは意味を失わないよう保持する。
     const match = /^\[([^\[\]\n]+)\]\(([^\s]+)\)$/.exec(text.slice(node.from, node.to));
@@ -118,9 +122,14 @@ export function extractTags(text: string): string[] {
 
 /** 最初の H1 を記事タイトルにする。コード内の # は対象にしない。 */
 export function noteTitle(text: string, fallback = '無題'): string {
-  const blocked = protectedRanges(text, false);
+  // A heading on the first line cannot be inside a code block.
+  let blocked: TextRange[] | undefined;
   for (const match of text.matchAll(/^ {0,3}#[ \t]+([^\n]*)$/gm)) {
-    if (!blocked.some(range => match.index >= range.from && match.index < range.to)) return match[1].replace(/[ \t]+#+[ \t]*$/, '').replace(/\[([^\]]+)\]\([^)]*\)/g, '$1').replace(/[*_`]/g, '').trim() || fallback;
+    if (match.index > 0) {
+      blocked ??= protectedRanges(text, false);
+      if (blocked.some(range => match.index >= range.from && match.index < range.to)) continue;
+    }
+    return match[1].replace(/[ \t]+#+[ \t]*$/, '').replace(/\[([^\]]+)\]\([^)]*\)/g, '$1').replace(/[*_`]/g, '').trim() || fallback;
   }
   return fallback;
 }
@@ -147,6 +156,7 @@ export function mapImagePaths(text: string, map: (path: string) => string): stri
 }
 
 export function videoEmbed(value: string) {
+  if (!/^https?:/i.test(value)) return null;
   try {
     const url = new URL(value);
     if (url.protocol !== 'https:' && url.protocol !== 'http:') return null;
