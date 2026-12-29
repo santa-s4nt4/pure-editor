@@ -10,6 +10,10 @@
 
 次の版を配布するには `npm version patch --no-git-tag-version` などで `package.json` とロックファイルのバージョンを上げ、変更を main に push します。macOS と iOS のアプリも `package.json` のバージョンを使います。Actions が検証したコミットにタグを付け、Release を自動で公開します。公開済みの版は以後も同じタグから取得できます。
 
+公開済みのタグが別コミットを指す場合は、ネイティブビルド前にエラーを表示します。次の版番号に更新してから push してください。同じコミットの再実行では公開済みファイルを上書きしません。公開後はタグのコミット、公開状態、macOS 版 ZIP・iOS 版 IPA・`build-info.json` の3点を確認し、Actions の実行概要にその版へのリンクを出します。
+
+macOS 版はリポジトリのルートで `bash scripts/install-latest-macos.sh` を実行すると、毎回最新の公開版をデスクトップに配置できます。[インストールの手順](../README.md#macos-の最新版を使う)を参照してください。
+
 Artifacts は各実行の画面から7日間取得できます。片方だけ成功した場合も、そのパッケージをダウンロードできます。この場合、Release は直前の配布のままです。Artifacts の取得には GitHub へのログインが必要です。`native-ios` を展開した中の `pure-ios-unsigned.ipa` を Sideloadly で使用します。
 
 Linux で検証が成功しても、Mac のジョブが始まることを保証するものではありません。iOS のネイティブビルドには macOS / Xcode が必要です。Mac ランナーの未割り当てと、アプリのコンパイルエラーは別々に確認してください。

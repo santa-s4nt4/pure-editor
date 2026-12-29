@@ -122,6 +122,7 @@ class ReleaseArtifactsTest(unittest.TestCase):
         gh.write_text('''#!/bin/sh
 printf "%s\\n" "$*" >> "$GH_TEST_LOG"
 case "$*" in
+  api*releases/tags/*) echo "$GH_TEST_RELEASE" ;;
   api*contents/package.json*) printf '{"version":"%s"}\\n' "$GH_TEST_VERSION" ;;
   api*compare/*) echo ahead ;;
   api*) echo "$GH_TEST_MAIN" ;;
@@ -130,15 +131,29 @@ esac
 ''')
         gh.chmod(0o755)
         git = binary / "git"
-        git.write_text('#!/bin/sh\nprintf "%s" "$GH_TEST_TAG"\n')
+        git.write_text('''#!/bin/sh
+if grep -Eq "^release (create|edit)" "$GH_TEST_LOG"; then
+  echo "$GH_TEST_PUBLISHED_TAG"
+else
+  echo "$GH_TEST_TAG"
+fi
+''')
         git.chmod(0o755)
         os.environ["PATH"] = str(binary) + os.pathsep + os.environ["PATH"]
         os.environ["GH_TEST_LOG"] = str(self.root / "gh-log")
         os.environ["GH_TEST_MAIN"] = COMMIT
         os.environ["GH_TEST_VERSION"] = "1.2.3"
+        os.environ["GH_TEST_PUBLISHED_TAG"] = COMMIT
+        os.environ["GITHUB_STEP_SUMMARY"] = str(self.root / "summary")
+        os.environ["GH_TEST_RELEASE"] = json.dumps({
+            "tag_name": "v1.2.3", "draft": False, "prerelease": False,
+            "html_url": "https://github.com/test/pure/releases/tag/v1.2.3",
+            "assets": [{"name": asset, "state": "uploaded", "size": 100}
+                       for asset in ["pure-macos.zip", "pure-ios-unsigned.ipa", "build-info.json"]],
+        })
 
-    def publish(self):
-        return subprocess.run(["bash", str(REPO / "scripts/ci/publish-release.sh")],
+    def publish(self, *args):
+        return subprocess.run(["bash", str(REPO / "scripts/ci/publish-release.sh"), *args],
                               cwd=self.root, capture_output=True, text=True)
 
     def test_stale_run_never_uploads(self):
@@ -166,6 +181,7 @@ esac
         self.assertIn("release create v1.2.3 release/pure-macos.zip "
                       "release/pure-ios-unsigned.ipa release/build-info.json --target " + COMMIT, commands)
         self.assertIn("--latest=true", commands)
+        self.assertIn("https://github.com/test/pure/releases/tag/v1.2.3", (self.root / "summary").read_text())
 
     def test_newer_version_can_finish_before_an_older_version(self):
         self.install_ci_tools()
@@ -181,6 +197,7 @@ esac
         self.install_ci_tools()
         self.make_pair()
         os.environ["GH_TEST_DRAFT"] = "false"
+        os.environ["GH_TEST_TAG"] = COMMIT
         self.assertEqual(self.publish().returncode, 0)
         log = self.root / "gh-log"
         self.assertNotRegex(log.read_text(), r"release (upload|edit|create)")
@@ -191,10 +208,28 @@ esac
 
     def test_existing_tag_for_another_commit_cannot_be_reused(self):
         self.install_ci_tools()
-        self.make_pair()
+        os.environ["GH_TEST_DRAFT"] = "false"
+        self.assertEqual(self.publish("--check-version").returncode, 0)
         os.environ["GH_TEST_TAG"] = OTHER_COMMIT + "\trefs/tags/v1.2.3"
-        self.assertNotEqual(self.publish().returncode, 0)
-        self.assertNotRegex((self.root / "gh-log").read_text(), r"release (upload|edit|create)")
+        self.assertNotEqual(self.publish("--check-version").returncode, 0)
+        self.make_pair()
+        result = self.publish()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Bump the app version", result.stdout)
+        self.assertNotIn("release", (self.root / "gh-log").read_text())
+
+    def test_publication_requires_the_expected_tag_and_complete_public_release(self):
+        self.install_ci_tools()
+        self.make_pair()
+        with patch.dict(os.environ, {"GH_TEST_PUBLISHED_TAG": OTHER_COMMIT}):
+            self.assertNotEqual(self.publish().returncode, 0)
+        for change in ({"draft": True}, {"prerelease": True}, {"tag_name": "v1.2.2"}, {"assets": []}):
+            with self.subTest(change=change):
+                release = json.loads(os.environ["GH_TEST_RELEASE"])
+                release.update(change)
+                with patch.dict(os.environ, {"GH_TEST_RELEASE": json.dumps(release)}):
+                    self.assertNotEqual(self.publish().returncode, 0)
+        self.assertFalse((self.root / "summary").exists())
 
     def test_native_build_stops_before_npm_when_frontend_is_wrong(self):
         self.install_ci_tools()

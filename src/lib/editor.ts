@@ -116,7 +116,13 @@ class ImageWidget extends WidgetType {
     image.decoding = 'async';
     image.onload = () => view.requestMeasure();
     image.onerror = () => { figure.textContent = '画像を表示できませんでした。'; };
-    figure.append(image);
+    const open = document.createElement('button');
+    open.type = 'button';
+    open.setAttribute('aria-label', this.alt ? `${this.alt}を拡大` : '画像を拡大');
+    open.setAttribute('aria-haspopup', 'dialog');
+    // 画像を開くときにカーソルを移動してソース行を展開しない。
+    open.addEventListener('mousedown', event => event.preventDefault());
+    open.append(image); figure.append(open);
     this.observer = new ResizeObserver(() => view.requestMeasure()); this.observer.observe(figure);
     void this.storage.imageUrl(this.path).then(url => {
       if (this.disposed) URL.revokeObjectURL(url);
@@ -126,7 +132,10 @@ class ImageWidget extends WidgetType {
   }
   destroy() { this.disposed = true; this.observer?.disconnect(); if (this.objectUrl) URL.revokeObjectURL(this.objectUrl); }
   get estimatedHeight() { return 280; }
-  ignoreEvent(event: Event) { return event.type !== 'mousedown' && event.type !== 'touchstart'; }
+  ignoreEvent(event: Event) {
+    if (event.target instanceof Element && event.target.closest('button')) return true;
+    return event.type !== 'mousedown' && event.type !== 'touchstart';
+  }
 }
 
 export async function compressImage(blob: Blob): Promise<Uint8Array> {
@@ -237,6 +246,7 @@ function mediaExtension(storage: StorageManager, onReference: EditorOptions['onR
       const widget = new TableWidget(table, state.doc, title?.[1] ?? '', byStart, onReference);
       decorations.push({ from: table.from, to: table.to, decoration: Decoration.replace({ widget, block: true, inclusive: false }) });
     }
+    let hasTitle = false;
     for (let number = 1; number <= state.doc.lines; number++) {
       const line = state.doc.line(number);
       if (hiddenMedia.some(range => range.from <= line.from && range.to >= line.to)) continue;
@@ -266,7 +276,9 @@ function mediaExtension(storage: StorageManager, onReference: EditorOptions['onR
         if (bullet) decorations.push({ from: line.from + bullet[1].length, to: line.from + bullet[0].length, decoration: Decoration.replace({ widget: new BulletWidget() }) });
       }
       if (heading) {
-        decorations.push({ from: line.from, to: line.from, decoration: Decoration.line({ class: `cm-heading-line cm-heading-level-${heading[2].length}`, attributes: number === 1 && heading[2].length === 1 && !line.text.slice(heading[0].length).trim() ? { 'data-empty-title': 'true' } : {} }) });
+        const title = !hasTitle && heading[2].length === 1;
+        if (title) hasTitle = true;
+        decorations.push({ from: line.from, to: line.from, decoration: Decoration.line({ class: `cm-heading-line cm-heading-level-${heading[2].length}${title ? ' cm-article-title' : ''}`, attributes: number === 1 && heading[2].length === 1 && !line.text.slice(heading[0].length).trim() ? { 'data-empty-title': 'true' } : {} }) });
         decorations.push({ from: line.from + heading[1].length, to: line.from + heading[0].length, decoration: Decoration.replace({}) });
       }
       if (media) {

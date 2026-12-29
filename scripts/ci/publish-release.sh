@@ -21,25 +21,48 @@ if [[ "$GITHUB_SHA" != "$head" ]]; then
   latest=false
 fi
 
+release_tag_commit() {
+  # The last line is the peeled commit if the existing tag is annotated.
+  git ls-remote origin "refs/tags/$tag" "refs/tags/$tag^{}" | awk 'END {print $1}'
+}
+tag_sha=$(release_tag_commit)
+if [[ -n "$tag_sha" && "$tag_sha" != "$GITHUB_SHA" ]]; then
+  echo "::error file=package.json::$tag already points to a different commit. Bump the app version before publishing."
+  exit 1
+fi
+case "${1:-}" in
+  --check-version) exit 0 ;;
+  '') ;;
+  *) echo 'Usage: publish-release.sh [--check-version]' >&2; exit 2 ;;
+esac
+
 python3 scripts/ci/artifacts.py verify-release
 assets=(release/pure-macos.zip release/pure-ios-unsigned.ipa release/build-info.json)
 draft=$(gh release view "$tag" --json isDraft --jq '.isDraft' 2>/dev/null) || draft=''
 if [[ "$draft" == false ]]; then
-  echo "::notice::$tag is already published."
-  exit 0
-fi
-
-# The last line is the peeled commit if the existing tag is annotated.
-tag_sha=$(git ls-remote origin "refs/tags/$tag" "refs/tags/$tag^{}" | awk 'END {print $1}')
-if [[ -n "$tag_sha" && "$tag_sha" != "$GITHUB_SHA" ]]; then
-  echo "::error::$tag already points to a different commit."
-  exit 1
-fi
-if [[ "$draft" == true ]]; then
+  echo "::notice::$tag is already published. Checking the existing release."
+elif [[ "$draft" == true ]]; then
   # Resume an interrupted upload before making the verified pair public.
   gh release upload "$tag" "${assets[@]}" --clobber
   gh release edit "$tag" --target "$GITHUB_SHA" --draft=false --latest="$latest"
 else
   gh release create "$tag" "${assets[@]}" --target "$GITHUB_SHA" --title "pure $tag" --latest="$latest" \
     --generate-notes --notes 'macOS and unsigned iOS packages. See build-info.json for the source commit and SHA-256 checksums.'
+fi
+
+if [[ "$(release_tag_commit)" != "$GITHUB_SHA" ]]; then
+  echo "::error::$tag does not point to the verified commit."
+  exit 1
+fi
+if ! url=$(gh api "$repo/releases/tags/$tag" | jq -er --arg tag "$tag" --args '
+  select(.tag_name == $tag and .draft == false and .prerelease == false)
+  | [.assets[] | select(.state == "uploaded" and .size > 0) | .name] as $uploaded
+  | select(($ARGS.positional - $uploaded) == [])
+  | .html_url' "${assets[@]##*/}"); then
+  echo "::error::Could not verify the published $tag release and all three assets."
+  exit 1
+fi
+echo "::notice::Verified $url"
+if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+  echo "Verified [pure $tag]($url) with macOS, iOS and build-info.json." >> "$GITHUB_STEP_SUMMARY"
 fi

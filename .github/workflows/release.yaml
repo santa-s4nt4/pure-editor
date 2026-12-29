@@ -37,6 +37,11 @@ jobs:
         run: |
           version=$(python3 scripts/ci/artifacts.py app-version)
           echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Check release version before native builds
+        if: ${{ github.ref == 'refs/heads/main' && (!inputs.platform || inputs.platform == 'both') }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash scripts/ci/publish-release.sh --check-version
       - uses: actions/setup-node@v4
         with:
           node-version: '22.12.0'
@@ -55,6 +60,7 @@ jobs:
           "$RUNNER_TEMP/actionlint" -shellcheck=
           bash -n scripts/ci/build-native.sh
           bash -n scripts/ci/publish-release.sh
+          bash -n scripts/install-latest-macos.sh
       - run: npm ci
       - name: Test app and release integrity
         run: |
@@ -114,7 +120,6 @@ jobs:
             echo "macOS: $MACOS_RESULT"
             echo "iOS: $IOS_RESULT"
             echo 'Native builds that succeeded remain in this run’s Artifacts for 7 days.'
-            echo 'A versioned Release is published after both packages pass verification on main.'
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/checkout@v4
         if: ${{ needs.macos.result == 'success' && needs.ios.result == 'success' }}
@@ -124,7 +129,7 @@ jobs:
           pattern: native-*
           merge-multiple: true
           path: release/
-      - name: Verify commit and publish both packages
+      - name: Publish and verify v${{ needs.verify.outputs.version }}
         if: ${{ needs.macos.result == 'success' && needs.ios.result == 'success' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -7,6 +7,7 @@ import { isExternalUrl, noteTitle, pagePath, toMarkdown, type Reference } from '
 import { StorageManager, R2Backend, chooseFolder, createBackend, loadSettings, persistSettings, persistLastFile, relocateImages, safeRelativePath, validateR2, mobile, native, type Note, type Settings } from './lib/storage';
 import { workspaceChannel, workspaceLock } from './lib/workspace';
 import { scrollIndicator } from './lib/scrollbar';
+import { titlePreview } from './lib/title-preview';
 import { NavigationHistory, type Visit } from './lib/navigation';
 import { filenameTitle } from './lib/note-filenames';
 import { articleOutline, type OutlineHeading } from './lib/outline';
@@ -16,6 +17,7 @@ import { PaperNotebook, isPaperPath } from './lib/paper-notebook';
 import { createPaperClient } from './lib/paper-native';
 import type { PaperClient, PaperFile } from './lib/paper-client';
 import PaperSettings from './components/PaperSettings';
+import ImageViewer from './components/ImageViewer';
 import AnimatedWordmark from './components/AnimatedWordmark';
 import PublicationIcon from './components/PublicationIcon';
 import { ArticlePublisher, GitHubRepository, loadGithubToken, saveGithubToken, targetKey, validatePublishingTarget } from './lib/github-publisher';
@@ -54,6 +56,7 @@ export default function App(props: { initialArticle?: string } = {}) {
   const [activeTitle, setActiveTitle] = createSignal('');
   const [deleted, setDeleted] = createSignal<{ path: string; backup: string; fromHome?: boolean } | null>(null);
   const [swipedRow, setSwipedRow] = createSignal<{ path: string; offset: number; dragging: boolean; full: boolean } | null>(null);
+  const [viewerImage, setViewerImage] = createSignal<HTMLImageElement>();
   const [palette, setPalette] = createSignal(false);
   const [screen, setScreen] = createSignal<'notes' | 'settings'>('notes');
   const [query, setQuery] = createSignal('');
@@ -69,6 +72,7 @@ export default function App(props: { initialArticle?: string } = {}) {
   const [outline, setOutline] = createSignal<OutlineHeading[]>([]);
   const [outlineCurrent, setOutlineCurrent] = createSignal<number | null>(null);
   const [outlineGutter, setOutlineGutter] = createSignal(0);
+  const outlineTitle = createMemo(() => outline().find(item => item.level === 1));
   const outlineLevel = createMemo(() => Math.min(6, ...outline().map(heading => heading.level)));
   const existingTags = createMemo(() => notes().flatMap(note => note.tags));
   let paper!: HTMLElement;
@@ -364,6 +368,7 @@ export default function App(props: { initialArticle?: string } = {}) {
   async function goHome(tag = '', restore?: Visit) {
     await flush();
     if (!restore) history.push({ kind: 'home', tag }, currentVisit());
+    setViewerImage(undefined);
     clearOutline?.(); clearOutline = undefined; editor?.destroy(); editor = undefined; dirty = false;
     setSwipedRow(null); setActivePath(''); setHome(true); setHomeTag(tag); setHomeQuery(restore?.query ?? ''); document.title = tag ? `${tag} — pure` : 'pure'; closePalette(); await reloadNotes();
     requestAnimationFrame(() => { if (home()) homeScroller.scrollTop = restore?.scroll ?? 0; });
@@ -700,6 +705,7 @@ export default function App(props: { initialArticle?: string } = {}) {
     void boot();
     let lastEscape = 0;
     const keydown = (event: KeyboardEvent) => {
+      if (viewerImage()) { lastEscape = 0; return; }
       if (event.isComposing) return;
       if (event.key === 'Escape' && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) {
         if (palette() || home() || event.repeat) { lastEscape = 0; return; }
@@ -731,7 +737,7 @@ export default function App(props: { initialArticle?: string } = {}) {
     const swipe = new HistorySwipe();
     let hintTimer: ReturnType<typeof setTimeout> | undefined;
     const handleSwipe = (event: Parameters<typeof swipe.feed>[0], target: Element | null) => {
-      if (mobile || !ready() || busy() || palette()) { swipe.reset(); setSwipeHint(null); return false; }
+      if (mobile || !ready() || busy() || palette() || viewerImage()) { swipe.reset(); setSwipeHint(null); return false; }
       if (target?.closest('select, .cm-tooltip, iframe')) { swipe.reset(); return false; }
       for (let node = target; node && node !== paper; node = node.parentElement) {
         if (node.scrollWidth > node.clientWidth + 1 && /auto|scroll/.test(getComputedStyle(node).overflowX)) { swipe.reset(); return false; }
@@ -756,7 +762,7 @@ export default function App(props: { initialArticle?: string } = {}) {
     const touchstart = (event: TouchEvent) => {
       if (!mobile) return;
       clearTimeout(hintTimer); setSwipeHint(null); suppressClickUntil = 0;
-      if (event.touches.length !== 1 || !ready() || busy() || palette()) { cancelTouch(); return; }
+      if (event.touches.length !== 1 || !ready() || busy() || palette() || viewerImage()) { cancelTouch(); return; }
       const target = event.target instanceof Element ? event.target : null;
       if (!target || target.closest('input, textarea, select, iframe, .cm-tooltip, .palette-trigger, .notice, .note-delete')) { contact = null; return; }
       if (window.getSelection()?.toString() || !home() && editor && !editor.view.state.selection.main.empty) { cancelTouch(); return; }
@@ -831,6 +837,10 @@ export default function App(props: { initialArticle?: string } = {}) {
     const paperDrag = (event: DragEvent) => { if ([...(event.dataTransfer?.types ?? [])].includes('Files') && home()) event.preventDefault(); };
     paper.addEventListener('drop', paperDrop, true); paper.addEventListener('dragover', paperDrag);
     window.addEventListener('keydown', keydown, true);
+    if (!mobile) {
+      onCleanup(titlePreview(paper, () => storage, path =>
+        !path || path === activePath() ? editor?.view.state.doc.toString() : undefined));
+    }
     const removeHomeScrollbar = scrollIndicator(homeScroller, homeScroller.parentElement!);
     document.addEventListener('visibilitychange', visibility);
     window.addEventListener('pagehide', pagehide);
@@ -859,7 +869,7 @@ export default function App(props: { initialArticle?: string } = {}) {
         <div class="note-grid"><For each={homeNotes()}>{note => <article class="note-card" data-note-path={note.path} classList={{ 'is-swiping': swipedRow()?.path === note.path && swipedRow()!.dragging, 'is-revealed': swipedRow()?.path === note.path && swipedRow()!.offset < 0, 'is-delete-ready': swipedRow()?.path === note.path && swipedRow()!.full }} style={{ '--row-offset': `${swipedRow()?.path === note.path ? swipedRow()!.offset : 0}px` }}>
           <Show when={mobile && !isPaperPath(note.path)}><button class="note-delete" type="button" aria-label={`${note.title}を削除`} tabindex={swipedRow()?.path === note.path ? 0 : -1} disabled={busy()} onClick={() => void deleteArticle(note.path)}>削除</button></Show>
           <div class="note-card-content">
-            <button class="note-title" type="button" disabled={!ready() || busy()} onClick={event => activateNote(event, note.path)} onDblClick={() => { if (!mobile) { clearTimeout(clickTimer); void openArticleWindow(note.path); } }}>{note.title}</button>
+            <button class="note-title" data-preview-path={note.path} type="button" disabled={!ready() || busy()} onClick={event => activateNote(event, note.path)} onDblClick={() => { if (!mobile) { clearTimeout(clickTimer); void openArticleWindow(note.path); } }}>{note.title}</button>
             <div class="note-tags">
               <Show when={note.publication?.visibility === 'public'}><PublicationIcon label="公開" status={publishStatus()} /></Show>
               <Show when={note.publication?.visibility === 'private' && publishStatus() !== '公開先は最新です'}><PublicationIcon pending label="取り下げ設定あり" status={publishStatus()} /></Show>
@@ -871,11 +881,17 @@ export default function App(props: { initialArticle?: string } = {}) {
         <Show when={ready() && homeNotes().length === 0}><p class="home-empty">{homeQuery() ? '見つかりませんでした。' : 'まだ、何も書かれていません。'}</p></Show>
       </div>
     </section>
-    <div class="writing-surface" hidden={home()} ref={host} aria-busy={!ready()} />
+    <div class="writing-surface" hidden={home()} ref={host} aria-busy={!ready()} onClick={event => {
+      const image = event.target.closest('.cm-embed-image button')?.querySelector('img');
+      if (image?.naturalWidth) setViewerImage(image);
+    }} />
+    <Show when={!home() && viewerImage()} keyed>{image =>
+      <ImageViewer image={image} onDismiss={() => setViewerImage(undefined)} />
+    }</Show>
     <Show when={ready() && !home() && !mobile && outline().length > 0}>
       <aside class="article-outline" onWheel={scrollOutline} style={{ '--toc-trigger-width': `${outlineGutter()}px` }}>
         <button class="outline-trigger" type="button" aria-label="目次を表示" onClick={event => event.currentTarget.parentElement?.querySelector<HTMLButtonElement>('nav button')?.focus()} />
-        <nav class="outline-panel" aria-label="記事の目次"><For each={outline()}>{heading => <button type="button" class="outline-heading" classList={{ 'is-current': heading.from === outlineCurrent() }} aria-current={heading.from === outlineCurrent() ? 'location' : undefined} style={{ '--toc-depth': String(heading.level - outlineLevel()) }} onClick={() => jumpToHeading(heading)}>{heading.title}</button>}</For></nav>
+        <nav class="outline-panel" aria-label="記事の目次"><For each={outline()}>{heading => <button type="button" class="outline-heading" data-preview-path={heading === outlineTitle() ? activePath() : undefined} classList={{ 'is-current': heading.from === outlineCurrent() }} aria-current={heading.from === outlineCurrent() ? 'location' : undefined} style={{ '--toc-depth': String(heading.level - outlineLevel()) }} onClick={() => jumpToHeading(heading)}>{heading.title}</button>}</For></nav>
       </aside>
     </Show>
     <div class="history-swipe" classList={{ 'is-visible': !!swipeHint(), 'is-forward': swipeHint()?.side === 1, 'is-unavailable': !swipeHint()?.available }} style={{ '--swipe-progress': String(swipeHint()?.progress ?? 0) }} aria-hidden="true"><span>{swipeHint()?.side === 1 ? '›' : '‹'}</span></div>
@@ -936,7 +952,7 @@ export default function App(props: { initialArticle?: string } = {}) {
           <div class="palette-results" id="note-options" role="listbox" aria-label="ノートとコマンド" aria-busy={busy()}>
             <Show when={filtered().length === 0 && query()}><p class="empty-result">まだ、ここには何もありません。</p></Show>
             <For each={actions()}>{(action, index) => <button type="button" role="option" id={`option-${index()}`} aria-selected={selected() === index()} class="palette-option" classList={{ 'is-action': action.kind === 'action', 'is-current': action.id === activePath() }} disabled={busy()} onPointerMove={() => setSelected(index())} onClick={() => void run(action)}>
-              <span class="option-name">{action.label}</span><span class="option-detail">{action.detail}</span><span class="option-enter" aria-hidden="true">↵</span>
+              <span class="option-name" data-preview-path={action.kind === 'note' ? action.id : undefined}>{action.label}</span><span class="option-detail">{action.detail}</span><span class="option-enter" aria-hidden="true">↵</span>
             </button>}</For>
           </div>
           <div class="palette-footer"><span>pure</span><span>↑ ↓ 選ぶ <span class="footer-space">↵ 開く</span></span></div>

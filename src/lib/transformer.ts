@@ -146,19 +146,53 @@ export function mapImagePaths(text: string, map: (path: string) => string): stri
   return replaceRanges(text, edits);
 }
 
-export function videoEmbed(value: string): { src: string; title: string } | null {
+export function videoEmbed(value: string) {
   try {
     const url = new URL(value);
     if (url.protocol !== 'https:' && url.protocol !== 'http:') return null;
     const host = url.hostname.replace(/^www\./, '');
     if (host === 'youtu.be' || host === 'youtube.com' || host === 'm.youtube.com') {
       const id = host === 'youtu.be' ? url.pathname.slice(1) : url.pathname === '/watch' ? url.searchParams.get('v') : /^\/(?:shorts|embed)\/([^/]+)$/.exec(url.pathname)?.[1];
-      if (id && /^[\w-]{11}$/.test(id)) return { src: `https://www.youtube-nocookie.com/embed/${id}`, title: 'YouTube 動画' };
+      if (id && /^[\w-]{11}$/.test(id)) return { provider: 'youtube' as const, id, src: `https://www.youtube-nocookie.com/embed/${id}`, title: 'YouTube 動画' };
     }
     if (host === 'vimeo.com' || host === 'player.vimeo.com') {
       const match = /^\/(?:video\/)?(\d+)(?:\/([a-zA-Z0-9]+))?\/?$/.exec(url.pathname);
-      if (match) return { src: `https://player.vimeo.com/video/${match[1]}${match[2] ? `?h=${match[2]}` : ''}`, title: 'Vimeo 動画' };
+      if (match) {
+        const hash = match[2] || url.searchParams.get('h') || '';
+        if (hash && !/^[a-zA-Z0-9]+$/.test(hash)) return null;
+        const id = match[1];
+        return { provider: 'vimeo' as const, id, hash, src: `https://player.vimeo.com/video/${id}${hash ? `?h=${hash}` : ''}`, title: 'Vimeo 動画' };
+      }
     }
   } catch { /* URL 以外は通常のテキストとして扱う。 */ }
+  return null;
+}
+
+/** 本文の順で探す。コードや画像の代替テキストに書かれた URL は対象外。 */
+export function firstPreviewMedia(text: string) {
+  if (!/!\[|https?:\/\//i.test(text)) return null;
+  const tree = parser.parse(text);
+  candidates: for (const match of text.matchAll(/!\[|https?:\/\/[^\s<>()[\]"`]+/gi)) {
+    const at = match.index;
+    if (escaped(text, at)) continue;
+    const node = tree.cursorAt(at, 1);
+    do {
+      if (literalNodes.has(node.name) || node.name === 'LinkReference') continue candidates;
+      if (node.name === 'Image') {
+        if (node.from !== at) continue candidates;
+        const image = /^!\[(?:\\.|[^\]\\\n])*\]\(<?(?:\.\/)?(assets\/[^/\n]+?\.webp)>?(?:\s+"[^"\n]*")?\)/i.exec(text.slice(at));
+        if (image) return { provider: 'local' as const, path: image[1] };
+        continue candidates;
+      }
+      if (node.name === 'Link') {
+        const url = node.node.getChild('URL');
+        if (url && at < url.from) continue candidates;
+      }
+    } while (node.parent());
+    if (match[0] !== '![') {
+      const video = videoEmbed(match[0]);
+      if (video) return video;
+    }
+  }
   return null;
 }

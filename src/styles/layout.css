@@ -9,6 +9,12 @@ button:disabled { cursor: wait; opacity: 0.5; }
 :where(button, input):focus-visible { outline: var(--focus-ring) solid var(--text-accent); outline-offset: 0.22em; }
 ::selection { background: var(--selection); }
 .paper { block-size: 100dvh; overflow: hidden; overscroll-behavior: none; background: var(--paper); }
+.paper, .palette-inner { isolation: isolate; }
+.title-preview {
+  position: fixed; inset: 0; margin: auto; z-index: -1; pointer-events: none;
+  inline-size: min(64vw, 44rem); block-size: 60dvh; object-fit: contain;
+  opacity: 0.36;
+}
 .writing-surface { block-size: 100dvh; }
 .writing-surface, .home-surface { position: relative; }
 .home-surface { block-size: 100dvh; font-size: var(--font-size-body); line-height: 2; letter-spacing: var(--letter-spacing-body); }
@@ -30,6 +36,8 @@ button:disabled { cursor: wait; opacity: 0.5; }
 .note-card { min-inline-size: 0; }
 .note-title { display: block; text-align: start; padding: 0; font-size: 1.05em; text-wrap: balance; overflow-wrap: anywhere; line-height: 1.8; }
 .note-title:hover { color: var(--text-accent); }
+.paper:has(> .title-preview) .note-title:hover { color: var(--text-ink); }
+.paper:has(> .title-preview) .note-tags { color: color-mix(in srgb, var(--text-ink) 68%, transparent); }
 .note-tags { display: flex; align-items: center; flex-wrap: nowrap; gap: 0.8em; min-block-size: 1em; max-inline-size: 100%; overflow: hidden; margin-block-start: 0.4em; font-size: 0.78em; color: var(--text-accent); }
 .note-tags button { padding: 0; min-inline-size: 0; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
 .tags-more { flex: 0 0 auto; }
@@ -75,13 +83,38 @@ button:disabled { cursor: wait; opacity: 0.5; }
 .cm-embed-image {
   margin: 0; padding-block: var(--embed-gap); min-block-size: 2em;
   color: var(--text-muted);
-  & img { display: block; max-inline-size: 100%; block-size: auto; margin-inline: auto; }
+  & button { display: block; margin-inline: auto; padding: 0; max-inline-size: 100%; cursor: zoom-in; }
+  & img { display: block; max-inline-size: 100%; block-size: auto; }
+}
+.image-viewer {
+  inline-size: 92vw; block-size: 88dvh; max-inline-size: none; max-block-size: none;
+  margin: auto; padding: 0; border: 0; background: transparent; overflow: auto;
+  overscroll-behavior: contain; scrollbar-width: none;
+  &[open] { display: flex; }
+  &::backdrop { background: rgb(0 0 0 / 84%); }
+  &::-webkit-scrollbar { display: none; }
+  & .image-zoom {
+    flex: none; margin: auto; padding: 0; cursor: zoom-in;
+    inline-size: min(92vw, 88dvh * var(--aspect));
+    user-select: none; -webkit-user-select: none;
+    &:focus { outline-offset: -2px; }
+    &.is-zoomed { inline-size: min(184vw, 176dvh * var(--aspect)); cursor: zoom-out; }
+    &.is-zoomed:active { cursor: grabbing; }
+  }
+  & img { display: block; inline-size: 100%; block-size: auto; }
+  & .image-close {
+    position: fixed; inset-block-start: max(.25rem, env(safe-area-inset-top)); inset-inline-end: .5rem;
+    inline-size: 2.75rem; block-size: 2.75rem; padding: 0; color: white; font: 1.5rem/1 sans-serif;
+  }
 }
 .cm-rule { position: relative; inline-size: 100%; block-size: 2.8em; }
+/* 表の両端に CodeMirror が置くカーソル用の行と、その外側の Markdown の空行だけを詰める。 */
+.cm-line:has(> br:only-child):has(+ .cm-table-preview, + .cm-line + .cm-table-preview),
+:is(.cm-table-preview, .cm-table-preview + .cm-line) + .cm-line:has(> br:only-child) { line-height: 0.6; }
 .cm-table-preview {
-  max-inline-size: 100%; overflow-x: auto; margin-block: 0.6em 1em;
-  & table { inline-size: 100%; border-collapse: collapse; line-height: 1.65; }
-  & :is(th, td) { min-inline-size: 4.5em; padding: 0.4em 0.65em; border: 1px solid color-mix(in srgb, var(--text-muted) 35%, transparent); text-align: start; vertical-align: top; white-space: normal; overflow-wrap: anywhere; }
+  max-inline-size: 100%; overflow-x: auto;
+  & table { inline-size: 100%; border-collapse: collapse; line-height: 1.45; }
+  & :is(th, td) { min-inline-size: 4.5em; padding: 0.2em 0.45em; border: 1px solid color-mix(in srgb, var(--text-muted) 35%, transparent); text-align: start; vertical-align: top; white-space: normal; overflow-wrap: anywhere; }
   & th { font-weight: 600; background: var(--surface-hover); }
   & button { padding: 0; text-align: inherit; }
   &:focus-visible { outline: 1px solid var(--text-faint); }
@@ -135,7 +168,7 @@ button:disabled { cursor: wait; opacity: 0.5; }
   inline-size: 100%; padding-block: 0.8em; padding-inline: calc(var(--palette-padding) - 0.65rem);
   border-radius: var(--control-radius); transition: background var(--motion-duration);
   &[aria-selected='true'] { background: var(--surface-hover); }
-  & .option-name { grid-column: 1; overflow-wrap: anywhere; }
+  & .option-name { grid-column: 1; justify-self: start; overflow-wrap: anywhere; }
   & .option-detail { grid-column: 1; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
   & .option-enter { grid-column: 2; grid-row: 1 / span 2; align-self: center; color: var(--text-faint); opacity: 0; }
   &[aria-selected='true'] .option-enter { opacity: 1; }

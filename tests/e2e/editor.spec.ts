@@ -760,6 +760,24 @@ test('表示名とURLをどちらの順で書いてもリンクを開き、保�
   await expect(page.locator('.cm-hashtag')).toHaveText('通常タグ');
 });
 
+test('表と前後の見出しの余白と、折り返しのない表の行高を本文1行以内に収める', async ({ page, isMobile }) => {
+  await newNote(page, isMobile, '表の余白');
+  const editor = page.getByRole('textbox', { name: 'ノート本文' });
+  await editor.fill('# 表の余白\n\n## 制作者情報\n\n| 役割 | 担当者 |\n| --- | --- |\n| CD | 田中 |\n\n## 広告賞情報\n\n末尾');
+  await editor.press('Meta+ArrowDown');
+  const table = page.getByRole('table');
+  await expect(table).toBeVisible();
+  const lineHeight = await editor.evaluate(el => parseFloat(getComputedStyle(el).lineHeight));
+  const before = (await page.locator('.cm-heading-level-2').first().boundingBox())!;
+  const after = (await page.locator('.cm-heading-level-2').last().boundingBox())!;
+  const box = (await table.boundingBox())!;
+  for (const gap of [box.y - before.y - before.height, after.y - box.y - box.height]) {
+    expect(gap).toBeGreaterThan(0);
+    expect(gap).toBeLessThan(lineHeight);
+  }
+  expect((await table.getByRole('row').last().boundingBox())!.height).toBeLessThanOrEqual(lineHeight);
+});
+
 test('表の空セルと列揃えを保ち、セルをクリックして編集できる', async ({ page, isMobile }) => {
   await newNote(page, isMobile, '制作メモ');
   const editor = page.getByRole('textbox', { name: 'ノート本文' });
