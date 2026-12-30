@@ -35,7 +35,7 @@ test('既存 Markdown は起動時に原本を残して修正し、コードと�
   expect(rows.find(file => file.path === codePath)?.text).toBe(code);
   const backups = rows.filter(file => file.path.startsWith('.trash/markdown-layout-'));
   expect(backups).toHaveLength(1); expect(backups[0].text).toBe(original);
-  expect(JSON.parse(rows.find(file => file.path === '_sync.json')!.text).files[path].updatedAt).toBe(updatedAt);
+  expect(JSON.parse(rows.find(file => file.path === '.pure-index.json')!.text).files[path].updatedAt).toBe(updatedAt);
   await page.reload(); await expect(page.locator('.writing-surface')).toHaveAttribute('aria-busy', 'false');
   expect((await files(page)).filter(file => file.path.startsWith('.trash/markdown-layout-'))).toHaveLength(1);
 });

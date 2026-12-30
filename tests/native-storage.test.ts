@@ -19,7 +19,7 @@ import { createBackend, relocateImages, StorageManager, type Settings } from '..
 let root: string;
 beforeEach(async () => { root = await actual.mkdtemp(join(tmpdir(), 'pure-storage-test-')); });
 afterEach(async () => { await actual.rm(root, { recursive: true, force: true }); });
-const config = (images: string): Settings => ({ folder: join(root, 'Notes'), imagesFolder: join(root, images), endpoint: '', bucket: '', accessKeyId: '', secretAccessKey: '', syncEnabled: false, lastFile: '' });
+const config = (images: string): Settings => ({ folder: join(root, 'Notes'), imagesFolder: join(root, images), lastFile: '' });
 
 describe('ネイティブ FS アダプターの保存先', () => {
   it('500件の一覧を開いた後、記事を1件開く際はその本文だけを読み、変更のない再走査では本文を読まない', async () => {
@@ -58,16 +58,16 @@ describe('ネイティブ FS アダプターの保存先', () => {
     expect(await manager.readNote('folder/note.md')).toBe(`# 題名\n![](${image})`);
     expect(await actual.readFile(join(settings.imagesFolder!, image.slice(7)))).toEqual(Buffer.from([1, 2, 3]));
   });
-  it('画像フォルダを変更するとコピーと参照更新を行い、同期ハッシュを維持する', async () => {
+  it('画像フォルダを変更するとコピーと参照更新を行い、記事のハッシュを維持する', async () => {
     const previous = config('Before'); const next = config('After');
     const manager = new StorageManager(await createBackend(previous)); await manager.initialize();
     const image = await manager.saveImage(new Uint8Array([4, 5, 6]));
     await manager.saveNote('note.md', `# 題名\n![](${image})`);
-    const oldIndex = JSON.parse(await actual.readFile(join(previous.folder, '_sync.json'), 'utf8'));
+    const oldIndex = JSON.parse(await actual.readFile(join(previous.folder, '.pure-index.json'), 'utf8'));
     await relocateImages(previous, next);
     expect(await actual.readFile(join(next.folder, 'note.md'), 'utf8')).toContain(`../After/${image.slice(7)}`);
     const restarted = new StorageManager(await createBackend(next)); await restarted.initialize();
-    const nextIndex = JSON.parse(await actual.readFile(join(next.folder, '_sync.json'), 'utf8'));
+    const nextIndex = JSON.parse(await actual.readFile(join(next.folder, '.pure-index.json'), 'utf8'));
     expect(nextIndex.files['note.md']).toEqual(oldIndex.files['note.md']);
     expect(await restarted.readNote('note.md')).toBe(`# 題名\n![](${image})`);
   });

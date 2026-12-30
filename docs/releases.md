@@ -2,6 +2,10 @@
 
 配布処理は [release.yaml](../.github/workflows/release.yaml) で実行します。ネイティブビルドは [native-build.yaml](../.github/workflows/native-build.yaml) を呼び出します。ローカルでアプリをビルドする必要はありません。
 
+## 0.2.0 の更新案内
+
+配布前に [0.2.0 のリリースノート](release-notes-folder-mode.md) を確認します。旧版で R2 を利用していた場合は、**更新前に全端末の本文と画像を Mac に揃えてバックアップ**します。[移行ガイド](folder-migration.md)と[実機確認表](folder-device-tests.md)も参照してください。
+
 ## 構成と成果物
 
 1. **Verify and build frontend (Linux)**：ワークフローの構文、単体テスト、配布前の整合性チェックを実行し、フロントエンドを1回ビルドします。`frontend` Artifact に保存します。

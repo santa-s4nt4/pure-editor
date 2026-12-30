@@ -4,7 +4,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { EditorView } from '@codemirror/view';
 import { createEditor } from './lib/editor';
 import { isExternalUrl, noteTitle, pagePath, toMarkdown, type Reference } from './lib/transformer';
-import { StorageManager, R2Backend, chooseFolder, createBackend, loadSettings, persistSettings, persistLastFile, relocateImages, safeRelativePath, validateR2, mobile, native, type Note, type Settings } from './lib/storage';
+import { StorageManager, switchLocation, createBackend, loadSettings, persistSettings, persistLastFile, relocateImages, safeRelativePath, mobile, native, type Note, type Settings } from './lib/storage';
 import { workspaceChannel, workspaceLock } from './lib/workspace';
 import { scrollIndicator } from './lib/scrollbar';
 import { titlePreview } from './lib/title-preview';
@@ -16,6 +16,10 @@ import { HistorySwipe, outlineScrollsArticle, wheelDistance } from './lib/gestur
 import { PaperNotebook, isPaperPath } from './lib/paper-notebook';
 import { createPaperClient } from './lib/paper-native';
 import type { PaperClient, PaperFile } from './lib/paper-client';
+import FolderSettings, { rememberFolder } from './components/FolderSettings';
+import { FolderBackend, folderStateStore, locationKey, type Folder } from './lib/folder-backend';
+import { FolderStorage, type FolderStatus } from './lib/folder-storage';
+import { executeFolderCopy, type FolderCopyPlan } from './lib/folder-copy';
 import PaperSettings from './components/PaperSettings';
 import ImageViewer from './components/ImageViewer';
 import AnimatedWordmark from './components/AnimatedWordmark';
@@ -76,7 +80,7 @@ export default function App(props: { initialArticle?: string } = {}) {
   const [draft, setDraft] = createSignal<Settings | null>(null);
   const [busy, setBusy] = createSignal(false);
   const [message, setMessage] = createSignal('');
-  const [syncStatus, setSyncStatus] = createSignal('同期はオフです');
+  const [folderStatus, setFolderStatus] = createSignal<FolderStatus>();
   const [settingsError, setSettingsError] = createSignal('');
   const [startupError, setStartupError] = createSignal('');
   const [swipeHint, setSwipeHint] = createSignal<{ side: -1 | 1; progress: number; available: boolean; committed: boolean } | null>(null);
@@ -92,7 +96,7 @@ export default function App(props: { initialArticle?: string } = {}) {
   let dialog!: HTMLDialogElement;
   let searchInput: HTMLInputElement | undefined;
   let editor: ReturnType<typeof createEditor> | undefined;
-  let storage: StorageManager;
+  let storage!: StorageManager;
   let unlistenStorage: (() => void) | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let toastTimer: ReturnType<typeof setTimeout> | undefined;
@@ -143,11 +147,18 @@ export default function App(props: { initialArticle?: string } = {}) {
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => setMessage(''), 7000);
   };
-  const journalKey = (path: string) => `pure-recovery:${settings()?.folder || 'browser'}:${path}${recoverySession ? `:${recoverySession}` : ''}`;
+  const journalKey = (path: string) => `pure-recovery:${locationKey(settings())}:${path}${recoverySession ? `:${recoverySession}` : ''}`;
   const remember = (text: string) => {
-    try { localStorage.setItem(journalKey(activePath()), text); }
+    try {
+      const key = journalKey(activePath());
+      if (storage instanceof FolderStorage) localStorage.setItem('base:' + key, storage.baseline(activePath()) ?? 'absent');
+      localStorage.setItem(key, text);
+    }
     catch { report('一時保存領域がいっぱいです。⌘ S で保存してください。'); }
   };
+  function clearJournal(key: string) {
+    localStorage.removeItem(key); localStorage.removeItem('base:' + key);
+  }
   let notesReload = 0;
   async function reloadNotes(checkDisk = true) {
     const request = ++notesReload; const current = storage;
@@ -170,7 +181,7 @@ export default function App(props: { initialArticle?: string } = {}) {
     const current = settings();
     if (current?.lastFile) {
       const path = manager.resolvePath(current.lastFile);
-      if (path !== current.lastFile) { setSettings({ ...current, lastFile: path }); await persistLastFile(path); }
+      if (path !== current.lastFile) { setSettings({ ...current, lastFile: path }); await persistLastFile(path, settings()!); }
     }
   }
   async function welcomeIfEmpty(manager: StorageManager) {
@@ -179,42 +190,55 @@ export default function App(props: { initialArticle?: string } = {}) {
     await manager.saveNamedNote(path, introduction);
     await reloadNotes();
   }
+  async function makeStorage(current: Settings, connecting = false) {
+    if (current.external) {
+      const folder = current.external;
+      const manager = new FolderStorage(folder, new FolderBackend(folder.id, folder.identity), await folderStateStore(folder), recoverySession || 'main');
+      await manager.initialize(connecting);
+      return manager;
+    }
+    const manager = new StorageManager(await createBackend(current));
+    await manager.initialize();
+    return manager;
+  }
   function bindStorage(manager: StorageManager) {
     unlistenStorage?.();
     storage = manager;
-    unlistenStorage = storage.onChange(event => {
-      if (event.type === 'files') {
-        workspace?.post('files', settings()?.folder || 'browser');
-        if (ready()) void reloadNotes(false).catch(error => report(String(error)));
-        clearTimeout(publishTimer);
-        if (publisher) setPublishStatus('公開同期を待っています');
-        if (ready() && !publishingPaused) publishTimer = setTimeout(() => { void syncPublished().catch(() => undefined); }, 1500);
-      }
-      else {
-        setSyncStatus({ idle: '同期済み', syncing: '同期しています', offline: '接続が戻ると再同期します', error: '同期を完了できませんでした' }[event.state]);
-        if (event.message) report(`${event.message} ローカルの文章は保存されています。`);
-        if (event.state === 'idle' && ready()) void (async () => {
-          await migrateLocalNotes(manager);
-          await welcomeIfEmpty(manager);
-          if (manager === storage) await reloadActiveAfterSync();
-        })().catch(error => report(String(error)));
-      }
+    setFolderStatus(undefined);
+    const off = manager instanceof FolderStorage ? manager.onStatus(status => {
+      const before = folderStatus();
+      setFolderStatus(status);
+      if (status.conflicts > (before?.conflicts ?? 0)) report('競合あり。外部の原本を残しました。設定の「保存先」から別名で復元できます。');
+      else if (status.pending > (before?.pending ?? 0)) report('端末に保存・反映待ち。設定の「保存先」から再試行できます。');
+      else if (status.reconnect && !before?.reconnect) report(status.detail);
+    }) : undefined;
+    const stop = manager.onChange(() => {
+      workspace?.post('files', locationKey(settings()));
+      if (ready()) void reloadNotes(false).catch(error => report(String(error)));
+      if (!publisher || publishingPaused || !ready()) return;
+      if (manager instanceof FolderStorage && !manager.publishPaths.size) return;
+      clearTimeout(publishTimer); setPublishStatus('公開同期を待っています');
+      publishTimer = setTimeout(() => { void syncPublished().catch(() => undefined); }, 1500);
     });
+    unlistenStorage = () => { stop(); off?.(); };
   }
   function connectPublisher() {
     const current = settings();
     publisher = native && githubToken() && current?.githubRepository ? new ArticlePublisher(new GitHubRepository(current.githubRepository, current.githubBranch || 'main', githubToken())) : undefined;
     setPublishStatus(publisher ? '公開同期を待っています' : 'GitHub は未接続です');
   }
-  async function syncPublished() {
+  async function syncPublished(manual = false) {
     const current = publisher;
     const currentStorage = storage;
     if (!current || publishingPaused || disposed) return;
+    const targets = currentStorage instanceof FolderStorage && !manual ? new Set(currentStorage.publishPaths) : undefined;
+    if (targets?.size === 0) return;
     setPublishStatus('公開先を更新しています');
     try {
       await workspaceLock(`pure-publish:${targetKey(current.remote.repository, current.remote.branch)}`, async () => {
         if (current !== publisher || currentStorage !== storage || publishingPaused || disposed) return;
-        await currentStorage.reloadSharedState(); await current.sync(currentStorage);
+        await currentStorage.reloadSharedState(); await current.sync(currentStorage, targets);
+        if (currentStorage instanceof FolderStorage && targets) for (const path of targets) currentStorage.publishPaths.delete(path);
       });
       if (current === publisher) setPublishStatus('公開先は最新です');
     }
@@ -223,7 +247,7 @@ export default function App(props: { initialArticle?: string } = {}) {
   async function changePublication(path: string, visibility: 'public' | 'private') {
     if (!publisher) { showSettings(); report('GitHub 公開の接続情報を設定してください。'); return; }
     await flush(); path = storage.resolvePath(path);
-    const previous = (await storage.listNotes()).find(note => note.path === path)?.publication;
+    const previous = storage instanceof FolderStorage ? await storage.inspect(path) : (await storage.listNotes()).find(note => note.path === path)?.publication;
     if (previous && targetKey(previous.repository, previous.branch) !== targetKey(publisher.remote.repository, publisher.remote.branch)) throw new Error(`この記事の公開先は ${previous.repository}（${previous.branch}）です。設定を元の公開先に戻してから操作してください。`);
     const intent = await publisher.intent(storage, path, visibility);
     await storage.setPublication(path, intent);
@@ -238,7 +262,7 @@ export default function App(props: { initialArticle?: string } = {}) {
     catch (error) { setArticleMenuError(error instanceof Error ? error.message : String(error)); }
     finally { setBusy(false); }
   }
-  async function reloadActiveAfterSync() {
+  async function reloadActiveArticle() {
     if (!editor || dirty || !activePath()) return;
     const current = editor;
     const doc = current.view.state.doc;
@@ -251,6 +275,7 @@ export default function App(props: { initialArticle?: string } = {}) {
       setActivePath(resolved); history.renamePaths(value => storage.resolvePath(value));
       updateTitle(content ?? current.view.state.doc.toString());
     }
+    if (content !== null && storage instanceof FolderStorage) await reloadNotes(false);
     if (content === null && current === editor && !dirty) { await goHome(); return; }
     if (content !== null && current === editor && !dirty && current.view.state.doc.toString() !== content && toMarkdown(current.view.state.doc.toString()) !== toMarkdown(content)) {
       const head = Math.min(current.view.state.selection.main.head, content.length);
@@ -274,15 +299,16 @@ export default function App(props: { initialArticle?: string } = {}) {
     // 前の保存の失敗で、以後の保存を止めない。
     saveTask = saveTask.catch(() => undefined).then(async () => {
       const renamed = await currentStorage.saveNamedNote(path, text, version.text);
+      if (currentStorage !== storage) return;
       if (activePath() === path && renamed !== path) {
         setActivePath(renamed); history.renamePaths(value => currentStorage.resolvePath(value));
-        if (settings()) { setSettings({ ...settings()!, lastFile: renamed }); await persistLastFile(renamed); }
-        if (localStorage.getItem(key) === text) localStorage.removeItem(key);
+        if (settings()) { setSettings({ ...settings()!, lastFile: renamed }); await persistLastFile(renamed, settings()!); }
+        if (localStorage.getItem(key) === text) clearJournal(key);
         if (editor?.view.state.doc.toString() !== text) remember(editor!.view.state.doc.toString());
       }
       version.text = text;
       if (editor?.view.state.doc.toString() === text && activePath() === renamed) dirty = false;
-      if (localStorage.getItem(key) === text) localStorage.removeItem(key);
+      if (localStorage.getItem(key) === text) clearJournal(key);
     });
     const pending = { storage: currentStorage, version, text, task: saveTask };
     pendingSave = pending;
@@ -359,12 +385,17 @@ export default function App(props: { initialArticle?: string } = {}) {
       setActivePath(path);
       loadedVersion = { text };
       const recovered = localStorage.getItem(journalKey(path));
+      if (storage instanceof FolderStorage) {
+        const base = localStorage.getItem('base:' + journalKey(path));
+        if (recovered !== null && base) storage.resumeDraft(path, base);
+        await reloadNotes(false);
+      }
       updateTitle(recovered ?? text);
-      editor = createEditor({ parent: host, text: recovered ?? text, storage, imagesAllowed: !isPaperPath(path), tags: existingTags, onChange: autosave, onReference: followReference, onError: report, onSave: () => void flush().then(() => report(isPaperPath(path) ? `ローカルに保存しました。${paperStatus()}` : '保存しました。')).catch(error => report(String(error))) });
+      editor = createEditor({ parent: host, text: recovered ?? text, storage, imagesAllowed: !isPaperPath(path), tags: existingTags, onChange: autosave, onReference: followReference, onError: report, onSave: () => void flush().then(() => report(isPaperPath(path) ? `ローカルに保存しました。${paperStatus()}` : folderStatus()?.label ?? '保存しました。')).catch(error => report(String(error))) });
       bindOutline(editor.view);
       dirty = recovered !== null && recovered !== text;
       if (dirty) timer = setTimeout(() => void flush().catch(error => report(String(error))), 2000);
-      else localStorage.removeItem(journalKey(path));
+      else clearJournal(journalKey(path));
       if (settings()) setSettings({ ...settings()!, lastFile: path });
       closePalette();
       if (!mobile) editor.view.focus();
@@ -373,7 +404,7 @@ export default function App(props: { initialArticle?: string } = {}) {
         const current = editor;
         requestAnimationFrame(() => { if (editor === current) current.view.scrollDOM.scrollTop = restore.scroll ?? 0; });
       }
-      if (settings()) await persistLastFile(path);
+      if (settings()) await persistLastFile(path, settings()!);
     });
     navigationTask = next;
     return next;
@@ -404,13 +435,13 @@ export default function App(props: { initialArticle?: string } = {}) {
     setBusy(true);
     try {
       await flush(); path = storage.resolvePath(path);
-      const publication = (await storage.listNotes()).find(note => note.path === path)?.publication;
+      const publication = storage instanceof FolderStorage ? await storage.inspect(path) : (await storage.listNotes()).find(note => note.path === path)?.publication;
       if (publication) {
         if (!publisher) throw new Error('公開済み記事は、GitHub に接続して取り下げてから削除してください。');
         await changePublication(path, 'private');
       }
       const fromHome = home(); const backup = await storage.deleteNote(path);
-      localStorage.removeItem(journalKey(path)); setDeleted({ path, backup, fromHome }); setSwipedRow(null);
+      clearJournal(journalKey(path)); setDeleted({ path, backup, fromHome }); setSwipedRow(null);
       if (!fromHome && activePath() === path) await goHome();
       else await reloadNotes();
       report('記事を削除しました。');
@@ -444,16 +475,18 @@ export default function App(props: { initialArticle?: string } = {}) {
       }
     } catch (error) { report(String(error)); }
   }
-  async function bindPaper(manager: StorageManager) {
-    const notebook = new PaperNotebook(manager.backend, paperClient() ?? null, () => {
-      workspace?.post('files', settings()?.folder || 'browser');
+  async function createPaperNotebook(manager: StorageManager) {
+    const notebook = new PaperNotebook(manager instanceof FolderStorage ? manager.device : manager.backend, paperClient() ?? null, () => {
+      if (manager !== storage) return;
+      workspace?.post('files', locationKey(settings()));
       void reloadNotes().catch(error => report(String(error)));
     }, status => {
+      if (manager !== storage) return;
       setPaperStatus(status);
       if (/失敗|変更があります|接続してください/.test(status)) report(status);
     });
     await notebook.initialize();
-    paperNotebook = notebook; manager.setPaperNotebook(notebook);
+    manager.setPaperNotebook(notebook); return notebook;
   }
   async function openPaper(path: string, original?: File) {
     if (!paperClient()?.connected || !paperNotebook) throw new Error('設定から Dropbox Paper に接続してください。');
@@ -493,7 +526,7 @@ export default function App(props: { initialArticle?: string } = {}) {
     try {
       await flush(); path = storage.resolvePath(path);
       if (!navigator.locks || typeof BroadcastChannel === 'undefined') throw new Error('複数ウィンドウの編集に必要な機能を利用できません。macOS を更新してください。');
-      const url = `/?article=${encodeURIComponent(path)}`;
+      const url = `/?article=${encodeURIComponent(path)}&workspace=${encodeURIComponent(locationKey(settings()))}`;
       if (!native) { window.open(url, '_blank', 'noopener,noreferrer'); return; }
       const { WebviewWindow } = await import('@tauri-apps/api/webviewWindow');
       const child = new WebviewWindow(`article-${crypto.randomUUID()}`, { url, title: notes().find(note => note.path === path)?.title ?? 'pure', width: 900, height: 800, minWidth: 340, minHeight: 440, titleBarStyle: 'overlay', hiddenTitle: true, dragDropEnabled: false });
@@ -561,11 +594,11 @@ export default function App(props: { initialArticle?: string } = {}) {
       const isPublic = notes().find(note => note.path === activePath())?.publication?.visibility === 'public';
       result.push({ id: 'publication', label: isPublic ? 'この記事を非公開にする' : 'この記事を公開する', detail: isPublic ? `${publishStatus()} · 取り下げ後も Git 履歴は残ります` : '本文・タグ・参照画像を公開リポジトリへ送る', kind: 'action', run: () => changePublication(activePath(), isPublic ? 'private' : 'public') });
     }
-    if (publisher) result.push({ id: 'publish-sync', label: '公開先を同期する', detail: publishStatus(), kind: 'action', run: async () => { await flush(); await syncPublished(); } });
+    if (publisher) result.push({ id: 'publish-sync', label: '公開先を同期する', detail: publishStatus(), kind: 'action', run: async () => { await flush(); await syncPublished(true); } });
     if (native) result.push({ id: 'paper-open', label: 'Paper ファイルを開く', detail: '⌘ O · 元の名前を維持して Dropbox と連携', kind: 'action', run: () => paperFileInput.click() });
     if (isPaperPath(activePath())) result.push({ id: 'paper-recover', label: 'Paper を読み直す', detail: 'ローカルにバックアップを残して Dropbox の内容を読み直す', kind: 'action', run: recoverPaper });
     if (!home() || homeTag()) result.push({ id: 'home', label: 'すべての記事', detail: '更新の新しい順に並べる', kind: 'action', run: () => goHome() });
-    result.push({ id: 'settings', label: '設定', detail: '保存する場所と、端末間の同期', kind: 'action', run: showSettings });
+    result.push({ id: 'settings', label: '設定', detail: '保存する場所と外観、記事の公開', kind: 'action', run: showSettings });
     return result;
   });
   const visibleActions = createMemo(() => mobile ? actions().slice(0, paletteLimit()) : actions());
@@ -587,43 +620,64 @@ export default function App(props: { initialArticle?: string } = {}) {
     try { await action.run(); } catch (error) { report(String(error)); }
     finally { setBusy(false); }
   }
+  async function changeLocation(folder?: Folder, plan?: FolderCopyPlan) {
+    if (busy() || !settings()) return;
+    await savePreferences(switchLocation(settings()!, folder), true, plan);
+  }
   async function saveSettings(event: SubmitEvent) {
     event.preventDefault();
     const next = draft();
     if (!next || busy()) return;
-    setBusy(true); setSettingsError('');
+    const changing = next.folder !== settings()?.folder || next.imagesFolder !== settings()?.imagesFolder;
+    try { await savePreferences(next, changing); }
+    catch (error) { setSettingsError(error instanceof Error ? error.message : String(error)); }
+  }
+  async function savePreferences(next: Settings, changing: boolean, plan?: FolderCopyPlan) {
+    setBusy(true); setSettingsError(''); clearTimeout(clickTimer);
+    publishingPaused = true; clearTimeout(publishTimer);
     try {
-      if (next.syncEnabled) validateR2(next);
       if (next.githubRepository) validatePublishingTarget(next.githubRepository, next.githubBranch || 'main');
-      publishingPaused = true; clearTimeout(publishTimer);
+      await diskRefresh; await navigationTask.catch(() => undefined); await flush();
       await publisher?.wait().catch(() => undefined);
-      await saveGithubToken(tokenDraft().trim()); setGithubToken(tokenDraft().trim());
-      await flush();
-      await storage.waitForSync();
-      if (next.folder !== settings()?.folder || next.imagesFolder !== settings()?.imagesFolder) {
-        await relocateImages(settings()!, next);
-        const manager = new StorageManager(await createBackend(next), native && next.syncEnabled ? new R2Backend(next) : null);
-        await manager.initialize(); await bindPaper(manager);
-        if (!next.syncEnabled) { await manager.migrateNoteNames(); await manager.migrateMarkdownLayout(); }
-        await persistSettings(next);
+      if (changing) {
+        const previous = settings()!;
+        if (plan) await executeFolderCopy(plan);
+        if (!previous.external && !next.external) await relocateImages(previous, next);
+        const manager = await makeStorage(next, true);
+        if (!native) { await manager.migrateNoteNames(); await manager.migrateMarkdownLayout(); }
+        const notebook = await createPaperNotebook(manager);
+        const initial = await manager.listNotes(false);
+        next = await persistSettings(next, previous);
+        if (next.external) rememberFolder(next.external);
         clearOutline?.(); clearOutline = undefined; editor?.destroy(); editor = undefined; dirty = false;
-        setSettings(next); bindStorage(manager);
-        await reloadNotes();
-        setActivePath(''); setHome(true); setHomeTag(''); history.reset(); document.title = 'pure'; closePalette();
+        setViewerImage(undefined); setDeleted(null); setSwipedRow(null); clearTimeout(timer);
+        ++notesReload; setSettings(next); bindStorage(manager); paperNotebook = notebook; setNotes(initial);
+        setActivePath(''); setHome(true); setHomeTag(''); setHomeQuery(''); setHomeLimit(pageSize);
+        setVisibilityFilter('all'); history.reset(); document.title = 'pure'; homeScroller.scrollTop = 0;
       } else {
-        await persistSettings(next);
-        setSettings(next);
-        storage.setRemote(native && next.syncEnabled ? new R2Backend(next) : null);
-        setSyncStatus(next.syncEnabled ? '同期を待っています' : '同期はオフです');
-        closePalette();
+        if (tokenDraft().trim() !== githubToken()) {
+          await saveGithubToken(tokenDraft().trim()); setGithubToken(tokenDraft().trim());
+        }
+        next = await persistSettings(next, settings()!); setSettings(next);
       }
-      connectPublisher(); publishingPaused = false;
-      workspace?.post('settings', next.folder || 'browser');
-      if (next.syncEnabled) void storage.sync();
-      void syncPublished().catch(() => undefined);
-      report('設定を保存しました。');
-    } catch (error) { setSettingsError(error instanceof Error ? error.message : String(error)); }
-    finally { publishingPaused = false; setBusy(false); }
+      closePalette(); connectPublisher();
+      workspace?.post('settings', locationKey(next));
+      report(changing ? next.external ? 'フォルダを開きました。' : '端末内の保存先を開きました。' : '設定を保存しました。');
+    } finally { publishingPaused = false; setBusy(false); }
+  }
+  async function refreshFolder(retry: boolean) {
+    if (!(storage instanceof FolderStorage)) return;
+    const manager = storage;
+    await flush(); await manager.refresh();
+    if (retry) await manager.retry();
+    await reloadNotes(false); await reloadActiveArticle();
+  }
+  async function recoverFolderItem(id: string) {
+    if (!(storage instanceof FolderStorage)) return;
+    const manager = storage;
+    await flush();
+    const path = await manager.recover(id);
+    if (manager === storage) { await reloadNotes(false); await openNote(path); }
   }
   function updateDraft(key: keyof Settings, value: string | boolean) { setDraft(previous => previous ? { ...previous, [key]: value } : null); }
   let diskRefresh: Promise<void> | undefined;
@@ -632,10 +686,12 @@ export default function App(props: { initialArticle?: string } = {}) {
     if (diskRefresh) return diskRefresh;
     diskRefresh = (async () => {
       await flush();
-      if (!await storage.refresh()) await reloadNotes(false);
-      if (publisher && !publishingPaused) await syncPublished().catch(() => undefined);
-      else await storage.sync();
-      await paperNotebook?.refresh(); await reloadActiveAfterSync();
+      const manager = storage;
+      await manager.refresh();
+      if (storage !== manager) return;
+      await reloadNotes(false);
+      if (publisher && !publishingPaused && !(manager instanceof FolderStorage)) await syncPublished().catch(() => undefined);
+      await paperNotebook?.refresh(); await reloadActiveArticle();
     })().catch(error => report(String(error))).finally(() => { diskRefresh = undefined; });
     return diskRefresh;
   }
@@ -663,15 +719,16 @@ export default function App(props: { initialArticle?: string } = {}) {
       clearTimeout(sharedTimer);
       sharedTimer = setTimeout(() => {
         sharedTask = sharedTask.catch(() => undefined).then(async () => {
-          if (disposed) return;
+          if (disposed || busy()) return;
           if (sharedSettingsChanged) {
             sharedSettingsChanged = false; await flush();
-            sessionStorage.setItem('pure-restore-visit', JSON.stringify(currentVisit()));
+            if (change.folder === locationKey(settings())) sessionStorage.setItem('pure-restore-visit', JSON.stringify(currentVisit()));
+            else window.history.replaceState(null, '', '/');
             location.reload(); return;
           }
-          if (change.folder !== (settings()?.folder || 'browser')) return;
-          await storage.reloadSharedState(); await reloadNotes(); await reloadActiveAfterSync();
-          if (!publishingPaused) { clearTimeout(publishTimer); publishTimer = setTimeout(() => void syncPublished().catch(() => undefined), 1500); }
+          if (change.folder !== locationKey(settings())) return;
+          await storage.reloadSharedState(); await reloadNotes(); await reloadActiveArticle();
+          if (!publishingPaused && !(storage instanceof FolderStorage)) { clearTimeout(publishTimer); publishTimer = setTimeout(() => void syncPublished().catch(() => undefined), 1500); }
         }).catch(error => report(String(error)));
       }, 40);
     });
@@ -679,25 +736,25 @@ export default function App(props: { initialArticle?: string } = {}) {
       try {
         const currentSettings = await loadSettings();
         setSettings(currentSettings);
-        const manager = new StorageManager(await createBackend(currentSettings));
+        const manager = await makeStorage(currentSettings);
         bindStorage(manager);
-        await manager.initialize();
         if (native) {
           const client = createPaperClient();
           try { await client.initialize(); setPaperClient(client); setPaperConnected(client.connected); setPaperStatus(client.connected ? '接続済み' : '未接続'); }
           catch (error) { report(String(error)); setPaperClient(client); }
         }
-        await bindPaper(manager);
-        const r2Enabled = native && currentSettings.syncEnabled;
-        if (r2Enabled) { manager.setRemote(new R2Backend(currentSettings)); await restoreRenamedDrafts(manager); }
-        else await migrateLocalNotes(manager, true);
+        paperNotebook = await createPaperNotebook(manager);
+        if (!native) await migrateLocalNotes(manager, true);
+        else if (!currentSettings.external) await restoreRenamedDrafts(manager);
         await reloadNotes(false);
-        if (!r2Enabled) await welcomeIfEmpty(manager);
+        if (!currentSettings.external) await welcomeIfEmpty(manager);
         try { setGithubToken(await loadGithubToken()); connectPublisher(); } catch (error) { setPublishStatus(String(error)); }
         setReady(true);
-        if (publisher) void syncPublished().catch(() => undefined);
-        else if (r2Enabled) void manager.sync();
-        if (paperConnected()) void paperNotebook?.refresh().then(() => reloadActiveAfterSync()).catch(error => report(String(error)));
+        if (manager instanceof FolderStorage) {
+          rememberFolder(manager.folder);
+          void manager.refresh().then(() => { if (manager === storage) return reloadNotes(false); }).catch(error => report(String(error)));
+        } else if (publisher) void syncPublished().catch(() => undefined);
+        if (paperConnected()) void paperNotebook?.refresh().then(() => reloadActiveArticle()).catch(error => report(String(error)));
         const restore = sessionStorage.getItem('pure-restore-visit');
         sessionStorage.removeItem('pure-restore-visit');
         if (restore) {
@@ -706,6 +763,8 @@ export default function App(props: { initialArticle?: string } = {}) {
           if (visit.kind === 'note' && notes().some(note => note.path === path)) await openNote(path, visit);
           else await goHome(visit.tag ?? '', visit.kind === 'home' ? visit : undefined);
         } else if (props.initialArticle) {
+          const requested = new URLSearchParams(location.search).get('workspace');
+          if (requested && requested !== locationKey(currentSettings)) { setHome(true); document.title = 'pure'; return; }
           if (!navigator.locks || typeof BroadcastChannel === 'undefined') throw new Error('複数ウィンドウの編集に必要な機能を利用できません。macOS を更新してください。');
           const path = safeRelativePath(props.initialArticle);
           if (!/\.md$/i.test(path) && !isPaperPath(path)) throw new Error('記事のパスが不正です。');
@@ -736,6 +795,7 @@ export default function App(props: { initialArticle?: string } = {}) {
     void boot();
     let lastEscape = 0;
     const keydown = (event: KeyboardEvent) => {
+      if (busy()) return;
       if (viewerImage()) { lastEscape = 0; return; }
       if (event.isComposing) return;
       if (event.key === 'Escape' && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) {
@@ -877,7 +937,9 @@ export default function App(props: { initialArticle?: string } = {}) {
     window.addEventListener('pagehide', pagehide);
     window.addEventListener('online', online);
     window.addEventListener('focus', online);
-    const retry = setInterval(() => { if (ready() && document.visibilityState === 'visible' && navigator.onLine) void refreshFromDisk(); }, 60_000);
+    const retry = setInterval(() => {
+      if (ready() && !busy() && document.visibilityState === 'visible') void refreshFromDisk();
+    }, 60_000);
     onCleanup(() => {
       disposed = true; clearTimeout(hintTimer); clearTimeout(clickTimer); clearTimeout(timer); clearTimeout(toastTimer); clearInterval(retry);
       clearTimeout(sharedTimer); workspace?.close();
@@ -937,27 +999,8 @@ export default function App(props: { initialArticle?: string } = {}) {
           <fieldset disabled={busy()}><legend>外観</legend>
             <div class="theme-options" role="radiogroup" aria-label="外観"><For each={[{ value: 'light', label: 'ライト' }, { value: 'dark', label: 'ダーク' }, { value: 'auto', label: '自動' }]}>{option => <label><input type="radio" name="theme" value={option.value} checked={(draft()?.theme ?? 'auto') === option.value} onChange={() => updateDraft('theme', option.value)} />{option.label}</label>}</For></div>
           </fieldset>
-          <fieldset disabled={busy()}><legend>Markdown の保存先</legend>
-            <p class="setting-description">{native ? '記事を .md ファイルとして保存します。' : 'ブラウザでは、この端末の中に保存されます。'}</p>
-            <p class="folder-path">{native ? draft()?.folder : 'このブラウザの保存領域'}</p>
-            <Show when={native && !mobile}><button class="text-button" type="button" onClick={async () => { try { const folder = await chooseFolder('notes'); if (folder) updateDraft('folder', folder); } catch (error) { setSettingsError(String(error)); } }}>Markdown のフォルダを選ぶ ↗</button></Show>
-          </fieldset>
-          <fieldset disabled={busy()}><legend>画像の保存先</legend>
-            <p class="folder-path">{native ? draft()?.imagesFolder || `${draft()?.folder}/assets` : 'このブラウザの保存領域'}</p>
-            <Show when={native && !mobile}><button class="text-button" type="button" onClick={async () => { try { const folder = await chooseFolder('images'); if (folder) updateDraft('imagesFolder', folder); } catch (error) { setSettingsError(String(error)); } }}>画像のフォルダを選ぶ ↗</button><p class="setting-description">画像の保存先を変えると、既存画像をコピーし、記事内の参照も更新します。</p></Show>
-          </fieldset>
-          <fieldset disabled={busy() || !native}><legend>端末間の同期</legend>
-            <label class="checkbox-label"><input type="checkbox" checked={draft()?.syncEnabled ?? false} onChange={event => updateDraft('syncEnabled', event.currentTarget.checked)} />Cloudflare R2 を使う</label>
-            <Show when={!native}><p class="setting-description">同期とフォルダの選択は、macOS・iOS アプリで利用できます。</p></Show>
-            <Show when={draft()?.syncEnabled}><div class="connection-fields r2-fields">
-              <label>Endpoint URL<input type="url" required placeholder="https://account-id.r2.cloudflarestorage.com" value={draft()?.endpoint ?? ''} onInput={event => updateDraft('endpoint', event.currentTarget.value.trim())} spellcheck={false} autocapitalize="off" /></label>
-              <label>Bucket Name<input required value={draft()?.bucket ?? ''} onInput={event => updateDraft('bucket', event.currentTarget.value.trim())} spellcheck={false} autocapitalize="off" /></label>
-              <label>Access Key ID<input required value={draft()?.accessKeyId ?? ''} onInput={event => updateDraft('accessKeyId', event.currentTarget.value.trim())} autocomplete="off" spellcheck={false} autocapitalize="off" /></label>
-              <label>Secret Access Key<input type="password" required value={draft()?.secretAccessKey ?? ''} onInput={event => updateDraft('secretAccessKey', event.currentTarget.value.trim())} autocomplete="off" spellcheck={false} /></label>
-              <p class="setting-description">{syncStatus()}。アクセスキーは端末のキーチェーンに保存します。</p>
-              <button class="text-button" type="button" onClick={() => void run({ id: 'sync', label: '', detail: '', kind: 'action', run: async () => { await flush(); await storage.sync(); } })}>今すぐ同期</button>
-            </div></Show>
-          </fieldset>
+          <FolderSettings current={settings()!} draft={draft()!} manager={storage} status={folderStatus()} busy={busy()}
+            update={updateDraft} flush={flush} open={changeLocation} refresh={refreshFolder} recover={recoverFolderItem} />
           <fieldset disabled={busy() || !native}><legend>GitHub に公開</legend>
             <p class="setting-description">すべての記事は初期状態で非公開です。記事の ⋯ または ⌘ L から公開を選ぶと、本文・タグ・参照画像を poin7s.com に公開します。取り下げ後も Git の過去履歴は残ります。</p>
             <div class="connection-fields github-fields"><label>記事専用リポジトリ<input placeholder="santa-s4nt4/pure-notes" value={draft()?.githubRepository ?? ''} onInput={event => updateDraft('githubRepository', event.currentTarget.value.trim())} spellcheck={false} autocapitalize="off" /></label>
@@ -967,7 +1010,7 @@ export default function App(props: { initialArticle?: string } = {}) {
           </fieldset>
           <Show when={native}><PaperSettings client={paperClient()} connected={paperConnected()} status={paperStatus()} onConnected={paperConnectionChanged} /></Show>
           <p class="settings-error" role="alert">{settingsError()}</p>
-          <div class="settings-footer"><span>pure <span class="version">0.1</span></span><button type="submit" class="save-button" disabled={busy()}>{busy() ? '保存しています' : '設定を保存'}</button></div>
+          <div class="settings-footer"><span>pure <span class="version">0.2</span></span><button type="submit" class="save-button" disabled={busy()}>{busy() ? '保存しています' : '設定を保存'}</button></div>
         </form>}>
           <div class="palette-search"><input ref={searchInput} type="text" role="combobox" aria-label="ノートを検索、または新しくつくる" aria-autocomplete="list" aria-controls="note-options" aria-expanded="true" aria-activedescendant={`option-${selected()}`} placeholder="ノートを探す、つくる。" value={query()} onInput={event => setQuery(event.currentTarget.value)} onKeyDown={event => {
             if (event.isComposing) return;

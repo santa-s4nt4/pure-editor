@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { fetch as nativeFetch } from '@tauri-apps/plugin-http';
 import { mapImagePaths, fromMarkdown, toMarkdown, extractTags, noteTitle } from './transformer';
-import { noteId } from './note-filenames';
+import { namedNotePath, filenameTitle, noteId } from './note-filenames';
 import { native, sha256, type StorageManager, type Note } from './storage';
 import { publicationDocument, validRevision, type Publication } from './publication';
 
@@ -96,42 +96,41 @@ export class GitHubRepository {
 
 export class ArticlePublisher {
   private running: Promise<void> = Promise.resolve();
-  private active: Promise<void> | null = null;
-  private again = false;
   constructor(readonly remote: GitHubRepository) {}
   wait() { return this.running; }
   async intent(storage: StorageManager, path: string, visibility: 'public' | 'private'): Promise<Publication> {
-    const id = noteId(path);
-    if (!id) throw new Error('Markdown の記事を選択してください。');
+    if (!/\.md$/i.test(path)) throw new Error('Markdown の記事を選択してください。');
     await this.wait().catch(() => undefined);
+    const bytes = await storage.backend.read(path);
+    if (!bytes) throw new Error('公開する記事を確認できません。');
+    const id = publicationDocument(decode(bytes)).publication?.id ?? noteId(path) ?? crypto.randomUUID().replaceAll('-', '');
     const snapshot = await this.remote.snapshot();
-    return { repository: this.remote.repository.toLowerCase(), branch: this.remote.branch, visibility, revision: crypto.randomUUID(), parent: snapshot.index.states[id]?.revision ?? null };
+    return { ...(id !== noteId(path) ? { id } : {}), repository: this.remote.repository.toLowerCase(), branch: this.remote.branch, visibility, revision: crypto.randomUUID(), parent: snapshot.index.states[id]?.revision ?? null };
   }
-  sync(storage: StorageManager): Promise<void> {
-    if (this.active) { this.again = true; return this.active; }
+  sync(storage: StorageManager, onlyPaths?: ReadonlySet<string>): Promise<void> {
+    // Each queued request keeps its own folder and explicit selection. Opening
+    // another folder must not widen a pending publication to all its articles.
+    const selected = onlyPaths && new Set(onlyPaths);
     const next = this.running.catch(() => undefined).then(async () => {
-      do {
-        this.again = false;
-        // R2 is the source for cross-device edits and withdrawals. Never publish
-        // a stale local snapshot while that synchronization is still in flight.
-        if (!await storage.sync()) throw new Error('端末間の同期が完了していないため、公開先の更新を待っています。R2 の接続状態を確認してください。');
-        const errors: string[] = [];
-        const notes = (await storage.listNotes()).filter(note => note.publication && targetKey(note.publication.repository, note.publication.branch) === targetKey(this.remote.repository, this.remote.branch));
-        if (!notes.length) return;
-        let snapshot = await this.remote.snapshot();
-        for (const note of notes) {
-          const publication = note.publication;
-          if (!publication || targetKey(publication.repository, publication.branch) !== targetKey(this.remote.repository, this.remote.branch)) continue;
-          try { if (await this.publish(storage, note, publication, snapshot)) snapshot = await this.remote.snapshot(); }
-          catch (error) { errors.push(error instanceof Error ? error.message : String(error)); }
-        }
-        if (errors.length) throw new Error([...new Set(errors)].join(' '));
-      } while (this.again);
-    }).finally(() => { this.active = null; });
-    this.running = next; this.active = next; return next;
+      if (selected && !selected.size) return;
+      const errors: string[] = [];
+      const target = targetKey(this.remote.repository, this.remote.branch);
+      const notes = (await storage.listNotes()).filter(note => (!selected || selected.has(note.path))
+        && note.publication && targetKey(note.publication.repository, note.publication.branch) === target);
+      if (!notes.length) return;
+      let snapshot = await this.remote.snapshot();
+      for (const note of notes) {
+        if (!note.publication) continue;
+        try { if (await this.publish(storage, note, note.publication, snapshot)) snapshot = await this.remote.snapshot(); }
+        catch (error) { errors.push(error instanceof Error ? error.message : String(error)); }
+      }
+      if (errors.length) throw new Error([...new Set(errors)].join(' '));
+    });
+    this.running = next;
+    return next;
   }
   private async publish(storage: StorageManager, note: Note, publication: Publication, snapshot: Snapshot) {
-    const id = noteId(note.path);
+    const id = publication.id ?? noteId(note.path);
     if (!id) return;
     const original = await storage.backend.read(note.path);
     if (!original) return;
@@ -141,7 +140,7 @@ export class ArticlePublisher {
     const prior = snapshot.index.articles.find(post => post.id === id);
     if (state && state.revision !== publication.revision && state.revision !== publication.parent || !state && publication.parent !== null) {
       // A stale device must never undo an explicit withdrawal (or a later re-publication).
-      throw new Error(`「${note.title}」の公開設定は別の端末で変更されています。R2 を同期するか、非公開に戻してから公開し直してください。`);
+      throw new Error(`「${note.title}」の公開設定は別の端末で変更されています。最新の設定を確認し、必要なら非公開に戻してから公開し直してください。`);
     }
     const index = structuredClone(snapshot.index);
     const changes: Change[] = [];
@@ -152,6 +151,10 @@ export class ArticlePublisher {
       const mapped = new Map<string, string>();
       for (const path of paths) {
         let decoded: string; try { decoded = decodeURIComponent(path); } catch { throw new Error('画像パスを読み取れません。'); }
+        // External notes carry ordinary paths relative to their subdirectory.
+        const prefix = '../'.repeat(note.path.split('/').length - 1);
+        if (prefix && decoded.startsWith(prefix)) decoded = decoded.slice(prefix.length);
+        else if (decoded.startsWith('./')) decoded = decoded.slice(2);
         if (!/^assets\/[^/\\]+\.webp$/i.test(decoded)) throw new Error('公開できないローカル画像があります。pure に貼り付け直してください。');
         const bytes = await storage.backend.read(decoded);
         if (!bytes) throw new Error(`公開する画像が見つかりません: ${decoded}`);
@@ -159,13 +162,14 @@ export class ArticlePublisher {
         assets.set(target, bytes); mapped.set(path, `../${target}`);
       }
       const body = mapImagePaths(toMarkdown(document.body), path => mapped.get(path) ?? path);
-      const markdownPath = `posts/${note.path.split('/').at(-1)!}`;
+      const name = noteId(note.path) === id ? note.path.split('/').at(-1)! : namedNotePath(filenameTitle(note.path), id);
+      const markdownPath = `posts/${name}`;
       const editorBody = fromMarkdown(document.body);
       const post: PublishedArticle = { id, title: noteTitle(editorBody, note.title), tags: extractTags(editorBody), excerpt: fromMarkdown(document.body).replace(/^#+\s+/gm, '').replace(/\n/g, ' ').slice(0, 160), updatedAt: note.updatedAt, markdownPath, assets: [...assets.keys()].sort(), contentHash: await sha256(encode(body)), revision: publication.revision };
       // File dates can differ after a restore or migration. Identical public
       // content is already synchronized regardless of those dates.
       if (prior && prior.revision === post.revision && prior.contentHash === post.contentHash && prior.markdownPath.normalize('NFC') === post.markdownPath.normalize('NFC') && prior.title === post.title && prior.excerpt === post.excerpt && JSON.stringify(prior.tags) === JSON.stringify(post.tags) && JSON.stringify(prior.assets) === JSON.stringify(post.assets)) return;
-      if (prior && prior.revision === publication.revision && prior.contentHash !== post.contentHash && prior.updatedAt > note.updatedAt) throw new Error(`「${note.title}」には新しい公開版があります。端末間の同期を確認してください。`);
+      if (prior && prior.revision === publication.revision && prior.contentHash !== post.contentHash && prior.updatedAt > note.updatedAt) throw new Error(`「${note.title}」には新しい公開版があります。保存先と公開先の内容を確認してください。`);
       index.articles = [...index.articles.filter(item => item.id !== id), post].sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id));
       changes.push({ path: markdownPath, bytes: encode(body) });
       for (const [path, bytes] of assets) if (!snapshot.files.has(path)) changes.push({ path, bytes });

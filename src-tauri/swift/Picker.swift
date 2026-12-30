@@ -1,0 +1,138 @@
+#if os(iOS)
+import Foundation
+import UIKit
+import UniformTypeIdentifiers
+
+// Only a digest crosses the webview boundary. Keep access grants on this device.
+private func bookmarkFile(_ id: String) throws -> URL {
+    guard id.utf8.count == 68, id.hasPrefix("ios-"),
+          id.utf8.dropFirst(4).allSatisfy({ (48...57).contains($0) || (97...102).contains($0) })
+        else { throw FolderError.invalid }
+    let manager = FileManager.default
+    let support = try manager.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+    var directory = support.appendingPathComponent("pure-folder-bookmarks", isDirectory: true)
+    try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+    var flags = URLResourceValues()
+    flags.isExcludedFromBackup = true
+    try directory.setResourceValues(flags)
+    return directory.appendingPathComponent(id, isDirectory: false)
+}
+
+func resolve(_ id: String) throws -> URL {
+    do {
+        let data = try Data(contentsOf: bookmarkFile(id))
+        var stale = false
+        let url = try URL(resolvingBookmarkData: data, bookmarkDataIsStale: &stale)
+        guard url.isFileURL, !stale else { throw FolderError.reconnect }
+        return url
+    } catch {
+        throw FolderError.reconnect
+    }
+}
+
+private func remember(_ url: URL) throws -> [String: String] {
+    guard url.isFileURL, url.startAccessingSecurityScopedResource() else { throw FolderError.reconnect }
+    defer { url.stopAccessingSecurityScopedResource() }
+    var selection: Result<[String: String], Error>?
+    var error: NSError?
+    NSFileCoordinator().coordinate(readingItemAt: url, options: .immediatelyAvailableMetadataOnly, error: &error) { selected in
+        selection = Result {
+            let kind = try selected.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            guard kind.isDirectory == true, kind.isSymbolicLink != true else { throw FolderError.invalid }
+            let key = selected.standardizedFileURL.path.precomposedStringWithCanonicalMapping
+            let id = "ios-" + digest(Data(key.utf8))
+            let bookmark = try selected.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil)
+            try bookmark.write(to: bookmarkFile(id), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            return ["id": id, "name": selected.lastPathComponent]
+        }
+    }
+    guard error == nil, let selection else { throw FolderError.reconnect }
+    return try selection.get()
+}
+
+// This object is used only for a single handoff between Tauri's blocking worker
+// and the main-thread picker. Never block the UI or perform file I/O there.
+private final class Choice {
+    let done = DispatchSemaphore(value: 0)
+    var result: Result<URL?, Error> = .failure(FolderError.unavailable)
+    func finish(_ value: Result<URL?, Error>) {
+        result = value
+        done.signal()
+    }
+}
+
+@MainActor
+private final class Picker: NSObject, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate {
+    private static var active: Picker?
+    private let choice: Choice
+    private init(_ choice: Choice) { self.choice = choice }
+
+    static func present(_ choice: Choice, export: URL?) {
+        guard active == nil else { choice.finish(.failure(FolderError.busy)); return }
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            .first { $0.activationState == .foregroundActive }
+        guard let presenter = scene?.windows.first(where: { $0.isKeyWindow })?.rootViewController,
+              presenter.viewIfLoaded?.window != nil, !presenter.isBeingDismissed,
+              presenter.presentedViewController == nil else {
+            choice.finish(.failure(FolderError.unavailable))
+            return
+        }
+        let controller: UIDocumentPickerViewController
+        if let export {
+            controller = UIDocumentPickerViewController(forExporting: [export], asCopy: true)
+        } else {
+            controller = UIDocumentPickerViewController(forOpeningContentTypes: [.folder], asCopy: false)
+        }
+        let delegate = Picker(choice)
+        active = delegate
+        controller.allowsMultipleSelection = false
+        controller.delegate = delegate
+        controller.presentationController?.delegate = delegate
+        presenter.present(controller, animated: true)
+    }
+
+    private func finish(_ result: Result<URL?, Error>) {
+        guard Self.active === self else { return }
+        Self.active = nil
+        choice.finish(result)
+    }
+
+    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        guard urls.count == 1 else { finish(.failure(FolderError.unavailable)); return }
+        finish(.success(urls[0]))
+    }
+
+    func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) { finish(.success(nil)) }
+    func presentationControllerDidDismiss(_ presentationController: UIPresentationController) { finish(.success(nil)) }
+}
+
+func pick(_ request: [String: Any]) throws -> Any {
+    guard !Thread.isMainThread else { throw FolderError.busy }
+    let manager = FileManager.default
+    let exporting = request["operation"] as? String == "export"
+    var temporary: URL?
+    defer { if let temporary { try? manager.removeItem(at: temporary) } }
+    let output: URL?
+    if exporting {
+        guard let name = request["name"] as? String, validName(name),
+              ["md", "webp"].contains((name as NSString).pathExtension.lowercased()),
+              let encoded = request["data"] as? String, let data = Data(base64Encoded: encoded)
+            else { throw FolderError.invalid }
+        let dir = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try manager.createDirectory(at: dir, withIntermediateDirectories: false)
+        temporary = dir
+        let file = dir.appendingPathComponent(name, isDirectory: false)
+        try data.write(to: file, options: .completeFileProtectionUntilFirstUserAuthentication)
+        output = file
+    } else {
+        output = nil
+    }
+    let selection = Choice()
+    DispatchQueue.main.async { Picker.present(selection, export: output) }
+    selection.done.wait()
+    let selected = try selection.result.get()
+    if exporting { return selected != nil }
+    guard let selected else { return NSNull() }
+    return try remember(selected)
+}
+#endif

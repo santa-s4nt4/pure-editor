@@ -289,3 +289,17 @@ button:disabled { cursor: wait; opacity: 0.5; }
 .palette:has(.article-actions) :is(.palette-search, .article-actions, .palette-footer) { flex-shrink: 0; }
 
 .palette-settings { padding: 0; color: var(--text-muted); }
+
+.folder-settings {
+  overflow-wrap: anywhere;
+  & .theme-options { margin-block-end: 1em; }
+  & .folder-buttons { display: flex; flex-wrap: wrap; gap: .5em 1.3em; margin-block: .6em; }
+  & .folder-buttons button, & .text-button {
+    padding: .4em 0; font-size: .92em; color: var(--text-ink);
+    text-decoration: underline; text-underline-offset: .3em; text-decoration-color: var(--text-faint);
+  }
+  & :is(.folder-record, .folder-findings, .copy-plan) { font-size: .9em; margin-block-start: 1em; }
+  & .folder-record summary { cursor: pointer; color: var(--text-muted); }
+  & .folder-record pre { white-space: pre-wrap; max-block-size: 10em; overflow: auto; }
+  & .folder-findings { color: var(--text-muted); }
+}

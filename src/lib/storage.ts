@@ -1,9 +1,7 @@
-import { isTauri, invoke } from '@tauri-apps/api/core';
+import { isTauri } from '@tauri-apps/api/core';
 import { appConfigDir, appDataDir, join } from '@tauri-apps/api/path';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import * as fs from '@tauri-apps/plugin-fs';
-import { fetch as nativeFetch } from '@tauri-apps/plugin-http';
-import { AwsClient } from 'aws4fetch';
 import { extractTags, fromMarkdown, noteTitle, toMarkdown } from './transformer';
 import { filenameTitle, namedNotePath, noteId, renameNoteLinks } from './note-filenames';
 import { isPaperPath, type PaperNotebook } from './paper-notebook';
@@ -16,47 +14,40 @@ export interface Settings {
   folder: string;
   imagesFolder?: string;
   theme?: 'light' | 'dark' | 'auto';
-  endpoint: string;
-  bucket: string;
-  accessKeyId: string;
-  secretAccessKey: string;
-  syncEnabled: boolean;
+  external?: { id: string; name: string; identity?: string };
+  lastFiles?: Record<string, string>;
   lastFile: string;
   githubRepository?: string;
   githubBranch?: string;
 }
 export interface Note { path: string; title: string; tags: string[]; excerpt: string; updatedAt: number; publication?: Publication }
-export interface SyncEntry { updatedAt: number; sha256: string; deleted?: boolean }
-export interface Manifest { version: 1; files: Record<string, SyncEntry> }
-interface LocalFile { path: string; updatedAt: number; stamp?: string }
+interface IndexEntry { updatedAt: number; sha256: string }
+export interface Manifest { version: 1; files: Record<string, IndexEntry> }
+export interface LocalFile { path: string; updatedAt: number; stamp?: string }
 export interface LocalBackend {
   readonly coordinationKey?: string;
   metadataVersion?(): Promise<string | undefined>;
   read(path: string): Promise<Uint8Array | null>;
+  readOriginal?(path: string): Promise<Uint8Array | null>;
   write(path: string, bytes: Uint8Array): Promise<void>;
   remove(path: string): Promise<void>;
   list(): Promise<LocalFile[]>;
 }
-export interface RemoteBackend {
-  get(path: string): Promise<{ bytes: Uint8Array; etag: string } | null>;
-  put(path: string, bytes: Uint8Array, condition?: string | null): Promise<void>;
-}
-export type StorageEvent = { type: 'files' } | { type: 'sync'; state: 'idle' | 'syncing' | 'offline' | 'error'; message?: string };
+export type StorageEvent = { type: 'files' };
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
-const defaults: Settings = { folder: '', imagesFolder: '', theme: 'auto', endpoint: '', bucket: '', accessKeyId: '', secretAccessKey: '', syncEnabled: false, lastFile: '' };
-const metadataPaths = ['_sync.json', '_sync-state.json', '_note-renames.json'];
-const fingerprint = (entry: SyncEntry | undefined) => entry ? `${entry.deleted ? 'deleted:' : ''}${entry.sha256}` : '';
+const indexPath = '.pure-index.json';
 const emptyManifest = (): Manifest => ({ version: 1, files: Object.create(null) });
 export const native = isTauri();
-export const mobile = /iPhone|iPad|iPod|Android/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+export const ios = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+export const mobile = ios || /Android/.test(navigator.userAgent);
 
 export function safeRelativePath(path: string): string {
   if (!path || path.startsWith('/') || /[\\\u0000-\u001f:]/.test(path) || path.split('/').some(part => !part || part === '.' || part === '..')) throw new Error('不正なファイルパスです。');
   return path;
 }
-function syncable(path: string): boolean {
-  return !path.split('/').some(p => p.startsWith('.')) && (/\.md$/i.test(path) || /^assets\/[^/]+\.webp$/i.test(path));
+function indexable(path: string): boolean {
+  return !path.split('/').some(p => p.startsWith('.') || p === '_pure') && (/\.md$/i.test(path) || /^assets\/[^/]+\.webp$/i.test(path));
 }
 const localMarkdownLink = (path: string) => /\.md$/i.test(path) && !/^(?:[a-z][\w+.-]*:|\/|#)/i.test(path);
 export async function sha256(bytes: Uint8Array): Promise<string> {
@@ -64,15 +55,18 @@ export async function sha256(bytes: Uint8Array): Promise<string> {
   return [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, '0')).join('');
 }
 export function parseManifest(bytes: Uint8Array): Manifest {
-  const value = JSON.parse(decoder.decode(bytes));
-  if (value?.version !== 1 || !value.files || typeof value.files !== 'object' || Array.isArray(value.files)) throw new Error('同期インデックスの形式が不正です。');
+  return parseIndex(JSON.parse(decoder.decode(bytes)));
+}
+function parseIndex(value: Manifest): Manifest {
+  if (value?.version !== 1 || !value.files || typeof value.files !== 'object' || Array.isArray(value.files)) throw new Error('記事索引の形式が不正です。');
   const result = emptyManifest();
   for (const [path, raw] of Object.entries(value.files)) {
-    const entry = raw as SyncEntry;
+    const entry = raw as IndexEntry & { deleted?: boolean };
     safeRelativePath(path);
-    if (!syncable(path) || !entry || !Number.isFinite(entry.updatedAt) || entry.updatedAt < 0 || !/^[a-f0-9]{64}$/.test(entry.sha256)) throw new Error('同期インデックスに不正な項目があります。');
+    if (!indexable(path) || !entry || !Number.isFinite(entry.updatedAt) || entry.updatedAt < 0 || !/^[a-f0-9]{64}$/.test(entry.sha256)) throw new Error('記事索引に不正な項目があります。');
     if (entry.deleted !== undefined && typeof entry.deleted !== 'boolean') throw new Error('削除履歴が不正です。');
-    result.files[path] = { updatedAt: entry.updatedAt, sha256: entry.sha256, ...(entry.deleted ? { deleted: true } : {}) };
+    // Older indexes may contain tombstones. They never authorize a deletion.
+    if (!entry.deleted) result.files[path] = { updatedAt: entry.updatedAt, sha256: entry.sha256 };
   }
   return result;
 }
@@ -85,29 +79,28 @@ class NativeBackend implements LocalBackend {
     return path.startsWith('assets/') ? `${this.images.replace(/\/$/, '')}/${path.slice(7)}` : `${this.root.replace(/\/$/, '')}/${path}`;
   }
   async metadataVersion() {
-    const stamps = await Promise.all(metadataPaths.map(async name => {
-      const path = this.full(name);
-      try {
-        const info = await fs.stat(path);
-        return info.mtime ? `${info.ino}/${info.size}/${info.mtime.getTime()}` : undefined;
-      } catch (error) {
-        if (await fs.exists(path)) throw error;
-        return 'missing';
-      }
-    }));
-    return stamps.includes(undefined) ? undefined : stamps.join('|');
+    const path = this.full(indexPath);
+    try {
+      const info = await fs.stat(path);
+      return info.mtime ? `${info.ino}/${info.size}/${info.mtime.getTime()}` : undefined;
+    } catch (error) {
+      if (await fs.exists(path)) throw error;
+      return 'missing';
+    }
   }
-  async read(path: string) {
+  async readOriginal(path: string) {
     const full = this.full(path);
     // A scan already found the file. Avoid a second native round trip for
     // every article and image, but never treat an unreadable file as deleted.
-    let bytes: Uint8Array;
-    try { bytes = await fs.readFile(full); }
+    try { return await fs.readFile(full); }
     catch (error) {
       if (await fs.exists(full)) throw error;
       return null;
     }
-    return path.endsWith('.md') ? encoder.encode(diskImagePaths(decoder.decode(bytes), path, this.root, this.images, false)) : bytes;
+  }
+  async read(path: string) {
+    const bytes = await this.readOriginal(path);
+    return bytes && path.endsWith('.md') ? encoder.encode(diskImagePaths(decoder.decode(bytes), path, this.root, this.images, false)) : bytes;
   }
   async write(path: string, bytes: Uint8Array) {
     const full = this.full(path);
@@ -125,7 +118,7 @@ class NativeBackend implements LocalBackend {
     const paths: { path: string; full: string }[] = [];
     const walk = async (directory: string, relative: string) => {
       for (const entry of await fs.readDir(directory)) {
-        if (entry.name.startsWith('.') || entry.isSymlink) continue;
+        if (entry.name.startsWith('.') || entry.name === '_pure' || entry.isSymlink) continue;
         const path = relative ? `${relative}/${entry.name}` : entry.name;
         const full = `${directory.replace(/\/$/, '')}/${entry.name}`;
         if (entry.isDirectory && path !== 'assets' && full !== this.images) await walk(full, path);
@@ -134,7 +127,7 @@ class NativeBackend implements LocalBackend {
     };
     await walk(this.root, '');
     for (const entry of await fs.readDir(this.images)) {
-      if (entry.isFile && !entry.isSymlink && /\.webp$/i.test(entry.name)) {
+      if (entry.isFile && !entry.name.startsWith('.') && !entry.isSymlink && /\.webp$/i.test(entry.name)) {
         paths.push({ path: `assets/${entry.name}`, full: `${this.images.replace(/\/$/, '')}/${entry.name}` });
       }
     }
@@ -198,7 +191,7 @@ export class BrowserBackend implements LocalBackend {
         const cursor = request.result;
         if (!cursor) return;
         const path = String(cursor.primaryKey);
-        if (syncable(path)) {
+        if (indexable(path)) {
           const key = cursor.key;
           files.push(Array.isArray(key) ? { path, updatedAt: Number(key[0]), stamp: String(key[1]) } : { path, updatedAt: Number(key), stamp: `v1/${key}` });
         }
@@ -210,84 +203,93 @@ export class BrowserBackend implements LocalBackend {
   }
 }
 
-export function validateR2(settings: Settings) {
-  const url = new URL(settings.endpoint);
-  if (url.protocol !== 'https:' || !/^(?:[a-z0-9-]+\.)*r2\.cloudflarestorage\.com$/.test(url.hostname) || url.port || url.username || url.password || url.search || url.hash || !['', '/'].includes(url.pathname)) throw new Error('R2 の S3 API エンドポイントを入力してください。');
-  if (!/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(settings.bucket) || !settings.accessKeyId.trim() || !settings.secretAccessKey.trim()) throw new Error('バケット名とアクセスキーを入力してください。');
+// Read and write only supported fields. Legacy credentials must never escape
+// the settings reader, including when another window only updates lastFile.
+function cleanSettings(value: Partial<Settings> | null): Settings {
+  const settings: Settings = {
+    folder: typeof value?.folder === 'string' ? value.folder : '',
+    imagesFolder: typeof value?.imagesFolder === 'string' ? value.imagesFolder : '',
+    theme: value?.theme === 'dark' || value?.theme === 'light' ? value.theme : 'auto',
+    lastFile: typeof value?.lastFile === 'string' ? value.lastFile : '',
+  };
+  if (typeof value?.githubRepository === 'string') settings.githubRepository = value.githubRepository;
+  if (typeof value?.githubBranch === 'string') settings.githubBranch = value.githubBranch;
+  if (value?.external && native && (!mobile || ios)) {
+    const { id, name, identity } = value.external;
+    if (typeof id !== 'string' || !id || typeof name !== 'string' || !name
+      || (identity !== undefined && (typeof identity !== 'string' || !/^[a-f0-9]{64}$/.test(identity)))) {
+      throw new Error('保存先の設定を読み取れませんでした。');
+    }
+    settings.external = { id, name, ...(identity ? { identity } : {}) };
+  }
+  if (value?.lastFiles && typeof value.lastFiles === 'object') {
+    settings.lastFiles = Object.fromEntries(Object.entries(value.lastFiles).filter(([key, path]) =>
+      /^(?:external|local):/.test(key) && typeof path === 'string'));
+  }
+  return settings;
 }
 
-export class R2Backend implements RemoteBackend {
-  private client: AwsClient;
-  constructor(private settings: Settings) {
-    validateR2(settings);
-    this.client = new AwsClient({ accessKeyId: settings.accessKeyId.trim(), secretAccessKey: settings.secretAccessKey.trim(), service: 's3', region: 'auto' });
+function locationKey(settings: Settings) {
+  if (settings.external) {
+    const { id, identity } = settings.external;
+    return 'external:' + id + (identity ? ':' + identity : '');
   }
-  private async request(path: string, method: string, bytes?: Uint8Array, condition?: string | null) {
-    safeRelativePath(path);
-    const url = `${this.settings.endpoint.replace(/\/$/, '')}/${this.settings.bucket}/${path.split('/').map(encodeURIComponent).join('/')}`;
-    const headers = new Headers();
-    if (bytes) headers.set('Content-Type', path.endsWith('.webp') ? 'image/webp' : path.endsWith('.md') ? 'text/markdown; charset=utf-8' : 'application/json');
-    if (condition === null) headers.set('If-None-Match', '*');
-    else if (condition) headers.set('If-Match', condition);
-    const body = bytes ? new Uint8Array(bytes) : undefined;
-    const signed = await this.client.sign(url, { method, headers, body });
-    return nativeFetch(signed.url, { method, headers: signed.headers, body, connectTimeout: 15_000, signal: AbortSignal.timeout(45_000) });
-  }
-  async get(path: string) {
-    const response = await this.request(path, 'GET');
-    if (response.status === 404) return null;
-    if (!response.ok) throw new Error(`R2 の取得に失敗しました（${response.status}）。`);
-    const etag = response.headers.get('etag');
-    if (!etag) throw new Error('R2 が ETag を返しませんでした。');
-    return { bytes: new Uint8Array(await response.arrayBuffer()), etag };
-  }
-  async put(path: string, bytes: Uint8Array, condition?: string | null) {
-    const response = await this.request(path, 'PUT', bytes, condition);
-    if (response.status === 412 || response.status === 409) throw new SyncConflict();
-    if (!response.ok) throw new Error(`R2 の保存に失敗しました（${response.status}）。`);
-  }
+  // iOS can change the absolute path of the app sandbox between launches.
+  return 'local:' + (mobile ? 'device' : settings.folder);
 }
-export class SyncConflict extends Error { constructor() { super('ほかの端末の変更を確認しています。'); } }
 
-async function readStoredSettings(): Promise<Settings> {
-  if (!native) {
-    try { return { ...defaults, ...JSON.parse(localStorage.getItem('pure-settings') || '{}'), syncEnabled: false }; }
-    catch { return { ...defaults }; }
-  }
-  const configDir = await appConfigDir();
-  await fs.mkdir(configDir, { recursive: true });
-  const path = await join(configDir, 'settings.json');
-  return { ...defaults, ...(await fs.exists(path) ? JSON.parse(await fs.readTextFile(path)) : {}) };
+export function switchLocation(settings: Settings, external?: Settings['external']): Settings {
+  const lastFiles = { ...settings.lastFiles, [locationKey(settings)]: settings.lastFile };
+  const next = { ...settings, external, lastFiles };
+  return { ...next, lastFile: lastFiles[locationKey(next)] ?? '' };
 }
+
 export async function loadSettings(): Promise<Settings> {
-  const settings = await readStoredSettings();
-  if (!native) return settings;
-  settings.secretAccessKey = await invoke<string>('read_secret');
+  if (!native) {
+    try { return cleanSettings(JSON.parse(localStorage.getItem('pure-settings') || '{}')); }
+    catch { return cleanSettings(null); }
+  }
+  const path = await join(await appConfigDir(), 'settings.json');
+  const raw = await fs.exists(path) ? await fs.readTextFile(path) : '{}';
+  let data: Partial<Settings> | null;
+  try { data = JSON.parse(raw); }
+  catch { throw new Error('設定ファイルを読み取れませんでした。'); }
+  const settings = cleanSettings(data);
   if (!settings.folder || mobile) settings.folder = await join(await appDataDir(), 'Documents', 'Notes');
   if (!settings.imagesFolder || mobile) settings.imagesFolder = await join(settings.folder, 'assets');
   return settings;
 }
-export function persistSettings(settings: Settings) {
+
+export function persistSettings(settings: Settings, expected?: Settings) {
   return workspaceLock('pure-settings', async () => {
-    if (native) await invoke('write_secret', { secret: settings.secretAccessKey });
-    await writeSettings(settings);
+    const saved = await loadSettings();
+    if (expected && locationKey(saved) !== locationKey(expected)) throw new Error('別のウィンドウで保存先が変わりました。設定を開き直してください。');
+    const lastFiles = { ...settings.lastFiles, ...saved.lastFiles, [locationKey(saved)]: saved.lastFile };
+    // A flush can rename the active note while the preferences panel is open.
+    const lastFile = expected ? lastFiles[locationKey(settings)] ?? '' : settings.lastFile;
+    return writeSettings({ ...settings, lastFiles, lastFile });
   });
 }
-export function persistLastFile(path: string) {
+export function persistLastFile(path: string, expected?: Settings) {
   return workspaceLock('pure-settings', async () => {
-    const settings = await readStoredSettings();
-    if (settings.lastFile !== path) await writeSettings({ ...settings, lastFile: path });
+    const settings = await loadSettings();
+    if (expected && locationKey(expected) !== locationKey(settings)) return;
+    if (settings.lastFile !== path || !settings.lastFiles) await writeSettings({ ...settings, lastFile: path });
   });
 }
 async function writeSettings(settings: Settings) {
+  const clean = cleanSettings(settings);
+  clean.lastFiles = { ...clean.lastFiles, [locationKey(clean)]: clean.lastFile };
   if (!native) {
-    localStorage.setItem('pure-settings', JSON.stringify({ ...settings, secretAccessKey: '', syncEnabled: false }));
-    return;
+    localStorage.setItem('pure-settings', JSON.stringify(clean));
+    return clean;
   }
   const directory = await appConfigDir();
+  await fs.mkdir(directory, { recursive: true });
   const path = await join(directory, 'settings.json');
-  await fs.writeTextFile(`${path}.tmp`, JSON.stringify({ ...settings, secretAccessKey: '' }, null, 2));
-  await fs.rename(`${path}.tmp`, path);
+  await fs.writeTextFile(path + '.tmp', JSON.stringify(clean, null, 2));
+  await fs.rename(path + '.tmp', path);
+  return clean;
 }
 export async function chooseFolder(kind: 'notes' | 'images' = 'notes'): Promise<string | null> {
   if (!native || mobile) return null;
@@ -302,7 +304,7 @@ export async function createBackend(settings: Settings): Promise<LocalBackend> {
 }
 
 export async function relocateImages(previous: Settings, next: Settings) {
-  if (!native || previous.folder !== next.folder || previous.imagesFolder === next.imagesFolder) return;
+  if (!native || previous.external || next.external || previous.folder !== next.folder || previous.imagesFolder === next.imagesFolder) return;
   const source = await createBackend(previous);
   const target = await createBackend(next);
   const notes: { path: string; bytes: Uint8Array }[] = [];
@@ -319,21 +321,21 @@ export async function relocateImages(previous: Settings, next: Settings) {
   catch (error) { for (const note of notes) await source.write(note.path, note.bytes); throw error; }
 }
 
-/** ローカル書込みは直列化。ネットワークの待機中も入力・保存を止めない。 */
+/** 同じ保存先の書き込みをウィンドウ間で直列化する。 */
 export class StorageManager {
-  private paper: PaperNotebook | undefined;
+  protected paper: PaperNotebook | undefined;
   setPaperNotebook(paper: PaperNotebook) { this.paper = paper; }
   private manifest = emptyManifest();
   private aliases: Record<string, string> = Object.create(null);
   // Build fallback indexes only when a link needs them. Keep them local to
-  // one operation so another window or an R2 rename can't leave stale entries.
+  // one operation so renames from other windows cannot leave stale entries.
   private pathResolver() {
     const files = this.manifest.files, aliases = this.aliases;
     let aliasKeys: Map<string, string> | undefined;
     const names = new Map<string, string>();
     const ids = new Map<string, string | null>();
     return (path: string) => {
-      if (files[path] && !files[path].deleted && !aliases[path]) return path;
+      if (files[path]) return path;
       if (!aliasKeys) {
         aliasKeys = new Map();
         for (const from of Object.keys(aliases)) {
@@ -341,11 +343,10 @@ export class StorageManager {
           if (!aliasKeys.has(key)) aliasKeys.set(key, from);
         }
         for (const name of Object.keys(files)) {
-          if (files[name].deleted) continue;
           const key = name.normalize('NFC');
           if (!names.has(key)) names.set(key, name);
           const id = noteId(name);
-          // Old links received over R2 can use the stable ID only if unique.
+          // Old links can use the stable ID only if unique.
           if (id) ids.set(id, ids.has(id) ? null : name);
         }
       }
@@ -363,19 +364,18 @@ export class StorageManager {
   }
   resolvePath(path: string): string { return this.pathResolver()(path); }
   get renamedPaths() { return { ...this.aliases }; }
-  private bases: Record<string, string> = Object.create(null);
+  private indexed = false;
+  private legacyIndex = false;
   private queue: Promise<unknown> = Promise.resolve();
-  private running: Promise<boolean> | null = null;
-  private syncAgain = false;
   private listeners = new Set<(event: StorageEvent) => void>();
   private noteCache = new Map<string, { hash: string; note: Note; links: { label: string; path: string }[]; listed?: Note }>();
   private diskVersions = new Map<string, { stamp: string; hash: string }>();
   private metadataVersion?: string;
   private layoutHashes = new Map<string, string>();
-  constructor(readonly backend: LocalBackend, private remote: RemoteBackend | null = null) {}
-  get hasHistory() { return Object.keys(this.manifest.files).length > 0; }
+  constructor(readonly backend: LocalBackend) {}
+  get hasHistory() { return this.indexed || this.legacyIndex || Object.keys(this.manifest.files).length > 0; }
   onChange(listener: (event: StorageEvent) => void) { this.listeners.add(listener); return () => this.listeners.delete(listener); }
-  private emit(event: StorageEvent) { for (const listener of this.listeners) listener(event); }
+  protected emit(event: StorageEvent) { for (const listener of this.listeners) listener(event); }
   private exclusive<T>(task: () => Promise<T>): Promise<T> {
     const next = this.queue.then(() => workspaceLock(this.backend.coordinationKey, async () => {
       if (this.backend.coordinationKey) await this.readMetadata();
@@ -384,34 +384,52 @@ export class StorageManager {
     this.queue = next.catch(() => { this.metadataVersion = undefined; });
     return next;
   }
-  private async persistIndex() {
-    await this.backend.write('_sync.json', encoder.encode(JSON.stringify(this.manifest, null, 2)));
-    await this.backend.write('_sync-state.json', encoder.encode(JSON.stringify(this.bases)));
+  private async persistIndex(manifest = this.manifest, aliases = this.aliases) {
+    await this.backend.write(indexPath, encoder.encode(JSON.stringify({ ...manifest, aliases })));
+    this.manifest = manifest;
+    this.aliases = aliases;
+    this.indexed = true;
   }
   private async readMetadata() {
-    // Native writes replace metadata files atomically. Another window's write
-    // changes their identities even when the clock hasn't advanced.
+    // The index is replaced atomically while holding the workspace lock.
     const version = await this.backend.metadataVersion?.();
     if (version !== undefined && this.metadataVersion === version) return;
-    const [existing, state, aliases] = await Promise.all(metadataPaths.map(path => this.backend.read(path)));
-    this.manifest = existing ? parseManifest(existing) : emptyManifest();
-    this.bases = Object.create(null);
+    const current = await this.backend.read(indexPath);
+    this.indexed = !!current;
+    this.manifest = emptyManifest();
     this.aliases = Object.create(null);
-    if (state) {
-      const parsed = JSON.parse(decoder.decode(state));
-      for (const [path, hash] of Object.entries(parsed)) if (typeof hash === 'string' && /^(?:deleted:)?[a-f0-9]{64}$/.test(hash)) this.bases[safeRelativePath(path)] = hash;
-    }
-    if (aliases) for (const [from, to] of Object.entries(JSON.parse(decoder.decode(aliases)))) {
-      if (typeof to === 'string') this.aliases[safeRelativePath(from)] = safeRelativePath(to);
+    if (current) {
+      const saved = JSON.parse(decoder.decode(current));
+      this.manifest = parseIndex(saved);
+      this.readAliases(saved.aliases);
+    } else {
+      // Only the device-local backend imports dates and rename hints. Original
+      // management files stay untouched, even when an older index is unreadable.
+      const [legacy, aliases] = await Promise.all(['_sync.json', '_note-renames.json'].map(file => this.backend.read(file).catch(() => null)));
+      this.legacyIndex = !!legacy;
+      if (legacy) {
+        try { this.manifest = parseManifest(legacy); }
+        catch { /* The scan below rebuilds metadata from actual files. */ }
+      }
+      if (aliases) {
+        try { this.readAliases(JSON.parse(decoder.decode(aliases))); }
+        catch { /* Do not block access to local documents on a malformed hint. */ }
+      }
     }
     this.metadataVersion = version;
+  }
+  private readAliases(value: Record<string, unknown> | undefined) {
+    for (const [from, to] of Object.entries(value ?? {})) {
+      if (typeof to !== 'string' || !/\.md$/i.test(from) || !/\.md$/i.test(to) || !indexable(from) || !indexable(to)) continue;
+      this.aliases[safeRelativePath(from)] = safeRelativePath(to);
+    }
   }
   async reloadSharedState() { await this.exclusive(async () => { if (!this.backend.coordinationKey) await this.readMetadata(); }); }
   async initialize() {
     if (!this.backend.coordinationKey) await this.readMetadata();
     await this.refresh();
   }
-  private cacheNote(path: string, bytes: Uint8Array, entry: SyncEntry) {
+  private cacheNote(path: string, bytes: Uint8Array, entry: IndexEntry) {
     const cached = this.noteCache.get(path);
     if (cached?.hash === entry.sha256) return;
     const document = publicationDocument(decoder.decode(bytes));
@@ -427,7 +445,7 @@ export class StorageManager {
   private async scanFiles() {
     const files = await this.backend.list();
     const previous = this.manifest.files;
-    const livePaths = new Map(Object.keys(previous).filter(path => !previous[path].deleted).map(path => [path.normalize('NFC'), path]));
+    const livePaths = new Map(Object.keys(previous).map(path => [path.normalize('NFC'), path]));
     const next = emptyManifest();
     let changed = false;
     for (let i = 0; i < files.length; i += 16) {
@@ -435,48 +453,38 @@ export class StorageManager {
         const path = livePaths.get(file.path.normalize('NFC')) ?? file.path;
         const seen = this.diskVersions.get(path);
         const old = previous[path];
-        if (file.stamp && seen?.stamp === file.stamp && old && !old.deleted && seen.hash === old.sha256
+        if (file.stamp && seen?.stamp === file.stamp && old && seen.hash === old.sha256
           && (!/\.md$/i.test(path) || this.noteCache.get(path)?.hash === old.sha256)) {
           return { path, file, entry: old };
         }
         const bytes = await this.backend.read(path);
-        if (!bytes || old?.deleted) return { path, file, bytes };
+        if (!bytes) return { path, file, bytes };
         const hash = await sha256(bytes);
         return { path, file, bytes, entry: old?.sha256 === hash ? old : { sha256: hash, updatedAt: file.updatedAt } };
       }));
       for (const { path, file, entry, bytes } of batch) {
-        if (!entry) {
-          if (bytes && previous[path]?.deleted) {
-            await this.backend.write(`.trash/deleted-${crypto.randomUUID()}/${path}`, bytes);
-            await this.backend.remove(path);
-          }
-          continue;
-        }
+        if (!entry) continue;
         next.files[path] = entry;
         if (entry !== previous[path]) changed = true;
         if (bytes && /\.md$/i.test(path)) this.cacheNote(path, bytes, entry);
         if (file.stamp) this.diskVersions.set(path, { stamp: file.stamp, hash: entry.sha256 });
       }
     }
-    for (const [path, entry] of Object.entries(previous)) {
+    for (const path of Object.keys(previous)) {
       if (next.files[path]) continue;
-      if (!entry.deleted) changed = true;
-      next.files[path] = entry.deleted ? entry : { ...entry, updatedAt: Date.now(), deleted: true };
+      changed = true;
       this.diskVersions.delete(path); this.noteCache.delete(path); this.layoutHashes.delete(path);
     }
-    if (changed) {
-      this.manifest = next;
-      try { await this.persistIndex(); }
-      catch (error) { this.manifest.files = previous; throw error; }
+    if (changed || (!this.indexed && this.hasHistory)) {
+      // A restored article at a previously renamed path owns its own draft.
+      for (const path of Object.keys(next.files)) delete this.aliases[path];
+      await this.persistIndex(next);
     }
     return changed;
   }
   async refresh() {
     const changed = await this.exclusive(() => this.scanFiles());
-    if (changed) {
-      if (this.running) this.syncAgain = true;
-      this.emit({ type: 'files' });
-    }
+    if (changed) this.emit({ type: 'files' });
     return changed;
   }
   async listNotes(checkDisk = true): Promise<Note[]> {
@@ -484,13 +492,13 @@ export class StorageManager {
       // Notifications from a completed write already have an up-to-date manifest.
       // A freshly opened list also checks Finder/external edits and removals.
       const changed = checkDisk || Object.entries(this.manifest.files).some(([path, entry]) =>
-        /\.md$/i.test(path) && !entry.deleted && this.noteCache.get(path)?.hash !== entry.sha256)
+        /\.md$/i.test(path) && this.noteCache.get(path)?.hash !== entry.sha256)
         ? await this.scanFiles() : false;
       const notes: Note[] = [];
       const resolve = this.pathResolver();
       for (const [path, entry] of Object.entries(this.manifest.files)) {
         const cached = this.noteCache.get(path);
-        if (entry.deleted || !cached) continue;
+        if (!cached) continue;
         if (cached.note.updatedAt !== entry.updatedAt) cached.note = { ...cached.note, updatedAt: entry.updatedAt };
         if (!cached.links.length) { notes.push(cached.note); continue; }
         const tags = new Set(cached.note.tags);
@@ -505,7 +513,7 @@ export class StorageManager {
       }
       return { notes, changed };
     });
-    if (changed) { this.emit({ type: 'files' }); void this.sync(true); }
+    if (changed) this.emit({ type: 'files' });
     if (this.paper) notes.push(...await this.paper.listNotes());
     return notes.sort((a, b) => b.updatedAt - a.updatedAt || a.path.localeCompare(b.path, 'ja'));
   }
@@ -518,7 +526,7 @@ export class StorageManager {
       if (!localMarkdownLink(target)) return false;
       const path = resolve(target);
       const entry = this.manifest.files[path];
-      if (!entry || entry.deleted) return false;
+      if (!entry) return false;
       if (titles.has(path)) return titles.get(path) === label.normalize('NFC');
       const cached = this.noteCache.get(path);
       if (cached?.hash !== entry.sha256) { missing.add(path); return false; }
@@ -542,13 +550,12 @@ export class StorageManager {
     const text = await this.exclusive(async () => {
       path = this.resolvePath(path);
       const entry = this.manifest.files[path];
-      if (entry?.deleted) return null;
       const bytes = await this.backend.read(safeRelativePath(path));
       stale = bytes ? await sha256(bytes) !== entry?.sha256 : !!entry;
       if (stale) this.diskVersions.delete(path);
       return bytes ? this.editorText(decoder.decode(bytes)) : null;
     });
-    if (stale) { await this.refresh(); void this.sync(true); }
+    if (stale) await this.refresh();
     return text;
   }
   async deleteNote(path: string): Promise<string> {
@@ -563,18 +570,23 @@ export class StorageManager {
       if (!bytes) return;
       await this.backend.write(backup, bytes);
       await this.backend.remove(path);
-      this.manifest.files[path] = { sha256: await sha256(bytes), updatedAt: Date.now(), deleted: true };
+      delete this.manifest.files[path];
+      this.noteCache.delete(path); this.diskVersions.delete(path); this.layoutHashes.delete(path);
       await this.persistIndex();
     });
-    this.emit({ type: 'files' }); void this.sync(true); return backup;
+    this.emit({ type: 'files' }); return backup;
   }
   async restoreNote(path: string, backup: string) {
-    const bytes = await this.backend.read(backup);
-    if (!bytes) throw new Error('復元する記事が見つかりません。');
-    if (await this.backend.read(this.resolvePath(path))) throw new Error('同名の記事があるため復元できません。');
-    const document = publicationDocument(decoder.decode(bytes));
-    const publication = document.publication ? { ...document.publication, visibility: 'private' as const, parent: document.publication.revision, revision: crypto.randomUUID() } : undefined;
-    await this.saveBytes(path, encoder.encode(withPublication(normalizeMarkdownLayout(document.body), publication)));
+    await this.exclusive(async () => {
+      const bytes = await this.backend.read(backup);
+      if (!bytes) throw new Error('復元する記事が見つかりません。');
+      const target = this.resolvePath(path);
+      if (await this.backend.read(target)) throw new Error('同名の記事があるため復元できません。');
+      const document = publicationDocument(decoder.decode(bytes));
+      const publication = document.publication ? { ...document.publication, visibility: 'private' as const, parent: document.publication.revision, revision: crypto.randomUUID() } : undefined;
+      await this.writeNoteBytes(target, encoder.encode(withPublication(normalizeMarkdownLayout(document.body), publication)));
+    });
+    this.emit({ type: 'files' });
   }
   async setPublication(path: string, publication: Publication) {
     if (isPaperPath(path)) throw new Error('Paper 文書は公開できません。Markdown の記事を選択してください。');
@@ -586,7 +598,7 @@ export class StorageManager {
       await this.writeIndexed(path, encoder.encode(withPublication(publicationDocument(decoder.decode(bytes)).body, publication)));
       await this.persistIndex();
     });
-    this.emit({ type: 'files' }); void this.sync(true);
+    this.emit({ type: 'files' });
   }
   async saveNote(path: string, text: string, expectedText?: string) {
     if (isPaperPath(path)) { if (!this.paper) throw new Error('Paper の保存先がありません。'); await this.paper.saveNote(path, text, expectedText); return; }
@@ -602,15 +614,14 @@ export class StorageManager {
       await this.persistIndex();
     });
     this.emit({ type: 'files' });
-    void this.sync(true);
     return path;
   }
-  /** Called before opening the first article, after the initial remote pull. */
+  /** Explicit device-local migration. External folders retain their file names. */
   async migrateNoteNames() {
     const moves = new Map<string, string>();
     await this.exclusive(async () => {
-      for (const [path, entry] of Object.entries(this.manifest.files)) {
-        if (!/\.md$/i.test(path) || entry.deleted || noteId(path)) continue;
+      for (const path of Object.keys(this.manifest.files)) {
+        if (!/\.md$/i.test(path) || noteId(path)) continue;
         const bytes = await this.backend.read(path);
         if (!bytes) continue;
         // Deriving legacy IDs from their old paths gives both devices the same identity.
@@ -619,7 +630,7 @@ export class StorageManager {
       }
       await this.renameNotes(moves);
     });
-    if (moves.size) { this.emit({ type: 'files' }); void this.sync(true); }
+    if (moves.size) this.emit({ type: 'files' });
     return moves.size;
   }
   async saveNamedNote(path: string, text: string, expectedText?: string): Promise<string> {
@@ -637,7 +648,7 @@ export class StorageManager {
       savedPath = path.normalize('NFC').toLocaleLowerCase() === next.normalize('NFC').toLocaleLowerCase() ? path : next;
       if (path !== savedPath) await this.renameNotes(new Map([[path, savedPath]]));
     });
-    this.emit({ type: 'files' }); void this.sync(true);
+    this.emit({ type: 'files' });
     return savedPath;
   }
   /** Normalize existing files once per content version. Keep original bytes,
@@ -645,9 +656,9 @@ export class StorageManager {
   async migrateMarkdownLayout(): Promise<number> {
     let count = 0;
     await this.exclusive(async () => {
-      const changes: { path: string; before: Uint8Array; bytes: Uint8Array; entry: SyncEntry }[] = [];
+      const changes: { path: string; before: Uint8Array; bytes: Uint8Array; entry: IndexEntry }[] = [];
       for (const [path, entry] of Object.entries(this.manifest.files)) {
-        if (!/\.md$/i.test(path) || entry.deleted || this.layoutHashes.get(path) === entry.sha256) continue;
+        if (!/\.md$/i.test(path) || this.layoutHashes.get(path) === entry.sha256) continue;
         const before = await this.backend.read(path);
         if (!before) continue;
         const document = publicationDocument(decoder.decode(before));
@@ -670,14 +681,14 @@ export class StorageManager {
       for (const item of changes) this.layoutHashes.set(item.path, this.manifest.files[item.path].sha256);
       count = changes.length;
     });
-    if (count) { this.emit({ type: 'files' }); void this.sync(true); }
+    if (count) this.emit({ type: 'files' });
     return count;
   }
   private async renameNotes(moves: ReadonlyMap<string, string>) {
     if (!moves.size) return;
-    const writes: { from: string; to: string; before: Uint8Array; bytes: Uint8Array; entry: SyncEntry }[] = [];
+    const writes: { from: string; to: string; before: Uint8Array; bytes: Uint8Array; entry: IndexEntry }[] = [];
     for (const [from, entry] of Object.entries(this.manifest.files)) {
-      if (!/\.md$/i.test(from) || entry.deleted) continue;
+      if (!/\.md$/i.test(from)) continue;
       const before = await this.backend.read(from);
       if (!before) continue;
       const text = decoder.decode(before);
@@ -694,25 +705,27 @@ export class StorageManager {
     for (const item of writes) await this.backend.write(`${backup}/${item.from}`, item.before);
     for (const item of writes) await this.backend.write(item.to, item.bytes);
     const resolve = this.pathResolver();
+    const aliases = Object.assign(Object.create(null), this.aliases);
+    const manifest = emptyManifest();
+    Object.assign(manifest.files, this.manifest.files);
     for (const alias of Object.keys(this.aliases)) {
       const next = moves.get(resolve(alias));
-      if (next) this.aliases[alias] = next;
+      if (next) aliases[alias] = next;
     }
     for (const [from, to] of moves) {
-      this.aliases[from] = to; delete this.aliases[to];
+      aliases[from] = to; delete aliases[to];
     }
-    await this.backend.write('_note-renames.json', encoder.encode(JSON.stringify(this.aliases)));
     for (const item of writes) {
-      this.manifest.files[item.to] = { ...item.entry, sha256: await sha256(item.bytes) };
-      if (item.from !== item.to) this.manifest.files[item.from] = { ...item.entry, updatedAt: Date.now(), deleted: true };
+      manifest.files[item.to] = { ...item.entry, sha256: await sha256(item.bytes) };
+      if (item.from !== item.to) delete manifest.files[item.from];
     }
-    await this.persistIndex();
+    await this.persistIndex(manifest, aliases);
     for (const item of writes) {
       if (item.from !== item.to) { await this.backend.remove(item.from); this.noteCache.delete(item.from); }
       this.cacheNote(item.to, item.bytes, this.manifest.files[item.to]);
     }
   }
-  private async writeIndexed(path: string, bytes: Uint8Array, entry?: SyncEntry) {
+  private async writeIndexed(path: string, bytes: Uint8Array, entry?: IndexEntry) {
     await this.backend.write(path, bytes);
     this.manifest.files[path] = entry ?? { sha256: await sha256(bytes), updatedAt: Date.now() };
     if (/\.md$/i.test(path)) this.cacheNote(path, bytes, this.manifest.files[path]);
@@ -720,7 +733,6 @@ export class StorageManager {
   private async saveBytes(path: string, bytes: Uint8Array, expectedText?: string, preservePublication = false) {
     await this.exclusive(() => this.writeNoteBytes(this.resolvePath(path), bytes, expectedText, preservePublication));
     this.emit({ type: 'files' });
-    void this.sync(true);
   }
   private async writeNoteBytes(path: string, bytes: Uint8Array, expectedText?: string, preservePublication = false) {
     const existing = await this.backend.read(path);
@@ -731,7 +743,7 @@ export class StorageManager {
     }
     const hash = await sha256(bytes);
     const sameBody = existing && await sha256(existing) === hash;
-    if (sameBody && this.manifest.files[path]?.sha256 === hash && !this.manifest.files[path].deleted) return;
+    if (sameBody && this.manifest.files[path]?.sha256 === hash) return;
     if (existing && !sameBody && expectedText !== undefined && toMarkdown(await this.editorText(decoder.decode(existing))) !== toMarkdown(expectedText)) {
       await this.keepConflict(path, existing);
     }
@@ -750,166 +762,9 @@ export class StorageManager {
     if (!bytes) throw new Error('画像が見つかりません。');
     return URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: 'image/webp' }));
   }
-  setRemote(remote: RemoteBackend | null) { this.remote = remote; }
-  async waitForSync() { await this.running; }
-  sync(localChange = false): Promise<boolean> {
-    if (!this.remote) return Promise.resolve(true);
-    if (this.running) { if (localChange) this.syncAgain = true; return this.running; }
-    this.emit({ type: 'sync', state: 'syncing' });
-    this.running = (async () => {
-      try {
-        await workspaceLock(this.backend.coordinationKey ? `${this.backend.coordinationKey}:sync` : undefined, async () => {
-          if (!this.remote) return;
-          let attempts = 0;
-          do {
-            this.syncAgain = false;
-            if (this.backend.coordinationKey) await this.reloadSharedState();
-            try { await this.reconcile(this.remote!); attempts = 0; }
-            catch (error) {
-              if (error instanceof SyncConflict && ++attempts < 4) { this.syncAgain = true; continue; }
-              throw error;
-            }
-          } while (this.syncAgain && this.remote);
-        });
-        this.emit({ type: 'sync', state: 'idle' });
-        return true;
-      } catch (error) {
-        this.emit({ type: 'sync', state: navigator.onLine ? 'error' : 'offline', message: error instanceof Error ? error.message : '同期を完了できませんでした。' });
-        return false;
-      } finally { this.running = null; }
-    })();
-    return this.running;
-  }
-  private async pullBytes(remote: RemoteBackend, path: string, hash: string) {
-    const revision = `_pure/objects/${hash}`;
-    const [archived, visible] = await Promise.all([remote.get(revision), remote.get(path)]);
-    const object = archived ?? visible;
-    if (!object || await sha256(object.bytes) !== hash) throw new SyncConflict();
-    if (!archived) await this.storeRevision(remote, hash, object.bytes);
-    if (!visible || (archived && await sha256(visible.bytes) !== hash)) {
-      await remote.put(path, object.bytes, visible?.etag ?? null);
-    }
-    return object.bytes;
-  }
-  private async storeRevision(remote: RemoteBackend, hash: string, bytes: Uint8Array) {
-    const revision = `_pure/objects/${hash}`;
-    try { await remote.put(revision, bytes, null); }
-    catch (error) {
-      if (!(error instanceof SyncConflict)) throw error;
-      const existing = await remote.get(revision);
-      if (!existing || await sha256(existing.bytes) !== hash) throw error;
-    }
-  }
   private async keepConflict(path: string, bytes: Uint8Array) {
     const extension = /\.md$/i.test(path) ? '.md' : '.webp';
     const conflict = `${path.slice(0, -extension.length)} (conflict ${Date.now()}-${crypto.randomUUID().slice(0, 6)})${extension}`;
     await this.writeIndexed(conflict, extension === '.md' ? encoder.encode(publicationDocument(decoder.decode(bytes)).body) : bytes);
-  }
-  private async reconcile(remote: RemoteBackend) {
-    const index = await remote.get('_sync.json');
-    const remoteManifest = index ? parseManifest(index.bytes) : emptyManifest();
-    let changed = false;
-    let lastNotification = -Infinity;
-    try {
-      await this.queue;
-      const pending = Object.entries(remoteManifest.files).filter(([path, entry]) => {
-        const local = this.manifest.files[path];
-        if (fingerprint(local) === fingerprint(entry)) return local.updatedAt !== entry.updatedAt;
-        return !local || this.bases[path] !== fingerprint(entry);
-      });
-      // Keep network I/O outside the workspace lock. Check again after each
-      // download so edits made while it was in flight still get conflict copies.
-      for (let i = 0; i < pending.length; i += 4) {
-        const batch = pending.slice(i, i + 4);
-        const downloads = await Promise.allSettled(batch.map(([path, entry]) =>
-          entry.deleted || fingerprint(this.manifest.files[path]) === fingerprint(entry)
-            ? undefined : this.pullBytes(remote, path, entry.sha256)));
-        await this.exclusive(async () => {
-          let applied = false;
-          try {
-            for (const [n, [path, entry]] of batch.entries()) {
-              const current = this.manifest.files[path];
-              const base = this.bases[path];
-              const incoming = fingerprint(entry);
-              if (fingerprint(current) === incoming) {
-                if (current.updatedAt === entry.updatedAt) continue;
-                this.manifest.files[path] = entry;
-              } else {
-                if (current && base === incoming) continue;
-                const download = downloads[n];
-                if (download.status === 'rejected') throw download.reason;
-                if (entry.deleted) {
-                  const bytes = await this.backend.read(path);
-                  if (bytes) {
-                    if (current && fingerprint(current) !== base) await this.keepConflict(path, bytes);
-                    await this.backend.write(`.trash/${Date.now()}-${crypto.randomUUID()}/${path}`, bytes);
-                    await this.backend.remove(path);
-                  }
-                  this.manifest.files[path] = entry;
-                } else {
-                  if (!download.value) throw new SyncConflict();
-                  if (current?.deleted && fingerprint(current) !== base) {
-                    await this.keepConflict(path, download.value);
-                  } else {
-                    if (current && !current.deleted && fingerprint(current) !== base) {
-                      const bytes = await this.backend.read(path);
-                      if (bytes) await this.keepConflict(path, bytes);
-                    }
-                    await this.writeIndexed(path, download.value, entry);
-                  }
-                }
-              }
-              this.bases[path] = incoming;
-              applied = true;
-            }
-          } finally {
-            if (applied) { await this.persistIndex(); changed = true; }
-          }
-        });
-        if (changed && performance.now() - lastNotification >= 1000) {
-          this.emit({ type: 'files' }); changed = false; lastNotification = performance.now();
-        }
-      }
-      await this.queue;
-      const snapshot: Manifest = structuredClone(this.manifest);
-      const merged: Manifest = { version: 1, files: { ...remoteManifest.files } };
-      // 各オブジェクトにも条件付き PUT を行い、他端末の文章の上書きを防ぐ。
-      for (const [path, entry] of Object.entries(snapshot.files)) {
-        if (entry.deleted) { merged.files[path] = entry; continue; }
-        if (fingerprint(remoteManifest.files[path]) !== fingerprint(entry)) {
-          const bytes = await this.backend.read(path);
-          if (!bytes || await sha256(bytes) !== entry.sha256) {
-            // External edits/deletions do not update the manifest themselves.
-            // Reindex before retrying so the same stale entry cannot loop forever.
-            this.diskVersions.delete(path); await this.refresh(); this.syncAgain = true; continue;
-          }
-          // 不変の内容を先に置くことで、文章 PUT とインデックス PUT の間の
-          // 終了・並行書込みでも、確定したインデックスの内容を必ず取得できる。
-          const revision = `_pure/objects/${entry.sha256}`;
-          const archived = await remote.get(revision);
-          if (!archived) await this.storeRevision(remote, entry.sha256, bytes);
-          else if (await sha256(archived.bytes) !== entry.sha256) throw new Error('R2 の保存内容を検証できませんでした。');
-          const previous = await remote.get(path);
-          await remote.put(path, bytes, previous?.etag ?? null);
-        }
-        merged.files[path] = entry;
-      }
-      if (JSON.stringify(merged.files) !== JSON.stringify(remoteManifest.files)) await remote.put('_sync.json', encoder.encode(JSON.stringify(merged, null, 2)), index?.etag ?? null);
-      await this.exclusive(async () => {
-        const bases = Object.assign(Object.create(null), this.bases);
-        let basesChanged = false;
-        for (const [path, entry] of Object.entries(merged.files)) {
-          const base = fingerprint(entry);
-          if (this.bases[path] === base) continue;
-          bases[path] = base; basesChanged = true;
-        }
-        if (basesChanged) {
-          await this.backend.write('_sync-state.json', encoder.encode(JSON.stringify(bases)));
-          this.bases = bases;
-        }
-      });
-    } finally {
-      if (changed) this.emit({ type: 'files' });
-    }
   }
 }

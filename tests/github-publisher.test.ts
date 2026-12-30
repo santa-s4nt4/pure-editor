@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { ArticlePublisher, GitHubChanged, GitHubRepository, emptyPublicIndex, parsePublicIndex, validatePublishingTarget } from '../src/lib/github-publisher';
-import { StorageManager, SyncConflict, sha256, type LocalBackend, type RemoteBackend } from '../src/lib/storage';
+import { StorageManager, type LocalBackend } from '../src/lib/storage';
 import { noteId } from '../src/lib/note-filenames';
 import { publicationDocument } from '../src/lib/publication';
 const encode = (text: string) => new TextEncoder().encode(text);
@@ -11,15 +11,6 @@ class Files implements LocalBackend {
   async write(path: string, bytes: Uint8Array) { this.files.set(path, bytes); }
   async remove(path: string) { this.files.delete(path); }
   async list() { return [...this.files.keys()].filter(path => !path.startsWith('.') && /\.md$|^assets\//.test(path)).map(path => ({ path, updatedAt: Date.now() })); }
-}
-class SyncRemote implements RemoteBackend {
-  objects = new Map<string, { bytes: Uint8Array; etag: string }>();
-  async get(path: string) { return this.objects.get(path) ?? null; }
-  async put(path: string, bytes: Uint8Array, condition?: string | null) {
-    const current = this.objects.get(path);
-    if (condition === null && current || condition && current?.etag !== condition) throw new SyncConflict();
-    this.objects.set(path, { bytes: bytes.slice(), etag: await sha256(bytes) });
-  }
 }
 class Repository extends GitHubRepository {
   index = emptyPublicIndex(); files = new Map<string, Uint8Array>(); commits: string[][] = []; beforeCommit: (() => Promise<void>) | undefined;
@@ -41,6 +32,23 @@ async function setup() {
 }
 
 describe('GitHub 記事公開', () => {
+  it('ID のない Markdown は元の名前を保ち、同じ公開 ID で更新・取り下げできる', async () => {
+    const { storage, remote, publisher } = await setup();
+    const path = 'メモ/old.md';
+    await storage.backend.write(path, encode('# Old'));
+    await storage.refresh();
+    const intent = await publisher.intent(storage, path, 'public');
+    await storage.setPublication(path, intent);
+    await publisher.sync(storage, new Set([path]));
+    expect(remote.index.articles[0].id).toBe(intent.id);
+    expect(remote.index.articles[0].markdownPath).toBe('posts/old--' + intent.id + '.md');
+    const withdrawal = await publisher.intent(storage, path, 'private');
+    expect(withdrawal.id).toBe(intent.id);
+    await storage.setPublication(path, withdrawal);
+    await publisher.sync(storage, new Set([path]));
+    expect(remote.index.articles).toHaveLength(0);
+    expect(await storage.readNote(path)).toBe('# Old');
+  });
   it('古い保存形式の記事でも、公開 Markdown では日付を前のリストに混ぜない', async () => {
     const { storage, remote, path, visibility } = await setup();
     await storage.backend.write(path, encode('# 公開する記事\n\n- parent\n  - child\n2025.1\n- next'));
@@ -108,31 +116,40 @@ describe('GitHub 記事公開', () => {
     await storage.saveNote(path, '# 古い端末の本文');
     await expect(publisher.sync(storage)).rejects.toThrow('新しい公開版'); expect(remote.commits).toHaveLength(1);
   });
-  it('公開先を更新する前にR2の新しい本文を取り込む', async () => {
-    const { storage, remote, publisher, path, visibility } = await setup(); await visibility('public');
-    const r2 = new SyncRemote(); storage.setRemote(r2); await storage.sync();
-    const other = new StorageManager(new Files(), r2); await other.initialize(); await other.sync(); other.setRemote(null);
-    await other.saveNote(path, '# 別端末の新しい本文'); other.setRemote(r2); await other.sync();
-    await publisher.sync(other); const count = remote.commits.length;
-    await publisher.sync(storage);
-    expect(await storage.readNote(path)).toBe('# 別端末の新しい本文'); expect(remote.commits).toHaveLength(count);
-  });
-  it('R2の同期に失敗したら公開を待ち、接続復帰後に再試行する', async () => {
+  it('明示した記事だけを公開し、空の選択や対象外の記事では接続しない', async () => {
     const { storage, remote, publisher, path } = await setup();
-    await storage.setPublication(path, await publisher.intent(storage, path, 'public'));
-    const r2 = new SyncRemote(); const get = r2.get.bind(r2);
-    r2.get = async () => { throw new Error('offline'); }; storage.setRemote(r2);
-    await expect(publisher.sync(storage)).rejects.toThrow('端末間の同期'); expect(remote.commits).toHaveLength(0);
-    r2.get = get; await publisher.sync(storage); expect(remote.commits).toHaveLength(1);
+    const untouched = await storage.createNote('対象外');
+    await storage.saveNote(untouched, '# 対象外');
+    for (const item of [path, untouched]) await storage.setPublication(item, await publisher.intent(storage, item, 'public'));
+    const snapshot = vi.spyOn(remote, 'snapshot');
+    await publisher.sync(storage, new Set());
+    await publisher.sync(storage, new Set(['missing.md']));
+    expect(snapshot).not.toHaveBeenCalled();
+    const selection = new Set([path]);
+    const work = publisher.sync(storage, selection); selection.add(untouched); await work;
+    expect(remote.index.articles.map(post => post.id)).toEqual([noteId(path)]);
+    expect([...remote.files.values()].map(decode).join()).not.toContain('対象外');
   });
-  it('R2から別端末の取り下げを先に取り込み、古い公開希望でエラーや再公開にしない', async () => {
-    const { storage, remote, publisher, path, visibility } = await setup(); await visibility('public');
-    const r2 = new SyncRemote(); storage.setRemote(r2); await storage.sync();
-    const other = new StorageManager(new Files(), r2); await other.initialize(); await other.sync();
-    await other.setPublication(path, await publisher.intent(other, path, 'private')); await publisher.sync(other);
-    await publisher.sync(storage);
-    expect((await storage.listNotes())[0].publication?.visibility).toBe('private');
-    expect(remote.index.articles).toHaveLength(0); expect(remote.commits).toHaveLength(2);
+  it('公開待ちの別フォルダの記事を混在させず、指定された両方を反映する', async () => {
+    const { storage, remote, publisher, path } = await setup();
+    const other = new StorageManager(new Files()); await other.initialize();
+    const second = await other.createNote('別フォルダ'); await other.saveNote(second, '# 別フォルダ');
+    await storage.setPublication(path, await publisher.intent(storage, path, 'public'));
+    await other.setPublication(second, await publisher.intent(other, second, 'public'));
+    await Promise.all([publisher.sync(storage, new Set([path])), publisher.sync(other, new Set([second]))]);
+    expect(remote.index.articles.map(post => post.id).sort()).toEqual([noteId(path), noteId(second)].sort());
+  });
+  it('外部のサブフォルダからルート assets を参照でき、ルート外へは辿らない', async () => {
+    const { storage, remote, publisher } = await setup();
+    const nested = 'sub/記事--12345678123456781234567812345678.md';
+    const image = await storage.saveImage(new Uint8Array([4, 2]));
+    await storage.saveNote(nested, '# 記事\n![](../' + image + ')');
+    await storage.setPublication(nested, await publisher.intent(storage, nested, 'public'));
+    await publisher.sync(storage, new Set([nested]));
+    expect(remote.index.articles[0].assets).toHaveLength(1);
+    await storage.saveNote(nested, '# 記事\n![](../../' + image + ')');
+    await expect(publisher.sync(storage, new Set([nested]))).rejects.toThrow('公開できないローカル画像');
+    expect(remote.commits).toHaveLength(1);
   });
   it('タイトル中の連続したピリオドも通常のファイル名として公開・取り下げできる', async () => {
     const { storage, remote, publisher, path } = await setup();

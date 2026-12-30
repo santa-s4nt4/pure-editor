@@ -37,6 +37,10 @@ case "${1:-}" in
 esac
 
 python3 scripts/ci/artifacts.py verify-release
+notes="macOS and unsigned iOS packages. See build-info.json for the source commit and SHA-256 checksums."
+if [[ "$version" == 0.2.0 ]]; then
+  notes=$(cat docs/release-notes-folder-mode.md)
+fi
 assets=(release/pure-macos.zip release/pure-ios-unsigned.ipa release/build-info.json)
 draft=$(gh release view "$tag" --json isDraft --jq '.isDraft' 2>/dev/null) || draft=''
 if [[ "$draft" == false ]]; then
@@ -44,10 +48,10 @@ if [[ "$draft" == false ]]; then
 elif [[ "$draft" == true ]]; then
   # Resume an interrupted upload before making the verified pair public.
   gh release upload "$tag" "${assets[@]}" --clobber
-  gh release edit "$tag" --target "$GITHUB_SHA" --draft=false --latest="$latest"
+  gh release edit "$tag" --notes "$notes" --target "$GITHUB_SHA" --draft=false --latest="$latest"
 else
   gh release create "$tag" "${assets[@]}" --target "$GITHUB_SHA" --title "pure $tag" --latest="$latest" \
-    --generate-notes --notes 'macOS and unsigned iOS packages. See build-info.json for the source commit and SHA-256 checksums.'
+    --generate-notes --notes "$notes"
 fi
 
 if [[ "$(release_tag_commit)" != "$GITHUB_SHA" ]]; then

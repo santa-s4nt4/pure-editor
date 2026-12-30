@@ -13,7 +13,7 @@ function relative(from: string, to: string): string {
 }
 const encoded = (path: string) => path.split('/').map(part => encodeURIComponent(part).replace(/[!'()*]/g, c => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)).join('/');
 
-/** 同期では assets/ を共通キーに使い、実ファイルでは正しい相対 URL にする。 */
+/** アプリ内では assets/ を共通キーに使い、実ファイルでは正しい相対 URL にする。 */
 export function diskImagePaths(text: string, notePath: string, notesFolder: string, imagesFolder: string, toDisk: boolean): string {
   const directory = normalized(`${notesFolder}/${notePath.split('/').slice(0, -1).join('/')}`);
   const images = normalized(imagesFolder);

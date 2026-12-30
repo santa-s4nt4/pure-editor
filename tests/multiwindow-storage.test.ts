@@ -19,6 +19,14 @@ async function windows() {
 }
 
 describe('複数ウィンドウの保存', () => {
+  it('同じ記事の復元操作が重なっても、他方で復元した同名ファイルを上書きしない', async () => {
+    const { a, b } = await windows();
+    const path = await a.createNote('元の記事'); await a.saveNote(path, '元の本文');
+    const backup = await a.deleteNote(path);
+    const results = await Promise.allSettled([a.restoreNote(path, backup), b.restoreNote(path, backup)]);
+    expect(results.filter(item => item.status === 'fulfilled')).toHaveLength(1);
+    expect(await a.readNote(path)).toBe('元の本文');
+  });
   it('別ウィンドウの削除後は、キャッシュを持つ一覧も通知や手動更新なしに実体を確認する', async () => {
     const { a, b } = await windows(); const path = await a.createNote('削除する記事');
     await a.saveNote(path, '# 削除する記事'); await b.reloadSharedState();
@@ -26,12 +34,12 @@ describe('複数ウィンドウの保存', () => {
     await a.deleteNote(path);
     expect(await b.listNotes()).toHaveLength(0); expect(await b.readNote(path)).toBeNull();
   });
-  it('別の記事を同時に保存しても同期インデックスから記事を落とさない', async () => {
+  it('別の記事を同時に保存しても記事索引から記事を落とさない', async () => {
     const { a, b, files } = await windows();
     const [first, second] = await Promise.all([a.createNote('A'), b.createNote('B')]);
     const paths = await Promise.all([a.saveNamedNote(first, '# A\n\n本文A'), b.saveNamedNote(second, '# B\n\n本文B')]);
-    const manifest = parseManifest(files.get('_sync.json')!);
-    expect(paths.every(path => manifest.files[path] && !manifest.files[path].deleted)).toBe(true);
+    const manifest = parseManifest(files.get('.pure-index.json')!);
+    expect(paths.every(path => manifest.files[path])).toBe(true);
     await a.reloadSharedState();
     expect((await a.listNotes()).map(note => note.title).sort()).toEqual(['A', 'B']);
   });
@@ -65,7 +73,7 @@ describe('複数ウィンドウの保存', () => {
     await a.saveNamedNote(path, '# 記事\n\n元'); await b.readNote(path); await a.deleteNote(path);
     await expect(b.saveNamedNote(path, '# 記事\n\n未保存の編集', '# 記事\n\n元')).rejects.toThrow('削除');
     expect(files.has(path)).toBe(false);
-    expect(parseManifest(files.get('_sync.json')!).files[path].deleted).toBe(true);
+    expect(parseManifest(files.get('.pure-index.json')!).files[path]).toBeUndefined();
   });
 
   it('Paper も他方の編集を読み直して、元の名前と競合前の本文を保持する', async () => {
@@ -100,11 +108,11 @@ describe('複数ウィンドウの保存', () => {
     const original = withPublication('# A\n\n- item\n2025.1', publication);
     files.set(first, encode(original)); files.set(second, encode('# B\n\n- parent\n  - child\n2024.1'));
     await a.refresh();
-    const before = parseManifest(files.get('_sync.json')!).files[first];
+    const before = parseManifest(files.get('.pure-index.json')!).files[first];
     expect(await a.migrateMarkdownLayout()).toBe(2);
     const fixed = files.get(first)!; const document = publicationDocument(new TextDecoder().decode(fixed));
     expect(document.body).toBe('# A\n\n- item\n\n2025.1'); expect(document.publication).toEqual(publication);
-    const entry = parseManifest(files.get('_sync.json')!).files[first];
+    const entry = parseManifest(files.get('.pure-index.json')!).files[first];
     expect(entry.updatedAt).toBe(before.updatedAt); expect(entry.sha256).toBe(await sha256(fixed));
     expect([...files.entries()].some(([path, bytes]) => path.startsWith('.trash/markdown-layout-') && new TextDecoder().decode(bytes) === original)).toBe(true);
     const backups = [...files.keys()].filter(path => path.startsWith('.trash/markdown-layout-')).length;
@@ -130,7 +138,7 @@ describe('複数ウィンドウの保存', () => {
     a.backend.write = async (path, bytes) => { if (path === second && !failed) { failed = true; throw new Error('保存失敗'); } await write(path, bytes); };
     await expect(a.migrateMarkdownLayout()).rejects.toThrow('保存失敗');
     expect(files.get(first)).toEqual(before.get(first)); expect(files.get(second)).toEqual(before.get(second));
-    expect(parseManifest(files.get('_sync.json')!)).toEqual(parseManifest(before.get('_sync.json')!));
+    expect(parseManifest(files.get('.pure-index.json')!)).toEqual(parseManifest(before.get('.pure-index.json')!));
     expect([...files.keys()].filter(path => path.startsWith('.trash/markdown-layout-'))).toHaveLength(2);
   });
 });

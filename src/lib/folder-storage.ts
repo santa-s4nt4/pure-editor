@@ -1,0 +1,415 @@
+import { StorageManager, sha256, type LocalBackend, type LocalFile, type Note } from './storage';
+import { folderKey, folderPath, type CheckedBackend, type Folder } from './folder-backend';
+import { diskImagePaths } from './image-paths';
+import { filenameTitle, namedNotePath, noteId, renameNoteLinks } from './note-filenames';
+import { extractTags, fromMarkdown, mapImagePaths, noteTitle, toMarkdown } from './transformer';
+import { publicationDocument, withPublication, type Publication } from './publication';
+import { workspaceLock } from './workspace';
+import { isPaperPath } from './paper-notebook';
+
+const encode = (text: string) => new TextEncoder().encode(text);
+const decode = (bytes: Uint8Array) => new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+const sameName = (path: string) => path.normalize('NFC').toLowerCase();
+const asset = (path: string) => /^assets\//i.test(path);
+const object = (hash: string) => `objects/${hash}.bin`;
+const conflict = () => new Error('PURE_CONFLICT');
+const toDisk = (text: string, path: string) => diskImagePaths(text, path, '/notes', '/notes/assets', true);
+function editorText(bytes: Uint8Array, path: string) {
+  const { body } = publicationDocument(decode(bytes));
+  return fromMarkdown(diskImagePaths(body, path, '/notes', '/notes/assets', false), undefined, true);
+}
+
+interface Listed extends LocalFile { hash?: string; note?: Note }
+export interface Recovery {
+  id: string; path: string; hash: string; kind: 'pending' | 'conflict' | 'deleted';
+  expected: string; owner: string; target?: string; time: number;
+}
+interface Index {
+  root: string; files: Listed[]; records: Recovery[]; aliases: [string, string][];
+}
+export interface FolderStatus {
+  label: string; pending: number; conflicts: number; reconnect: boolean; records: Recovery[]; detail: string;
+}
+
+// Only device-local state is serialized. Immutable objects keep a failed edit and
+// its original bytes available even when a provider evicts the entire directory.
+export class FolderStorage extends StorageManager {
+  private files = new Map<string, Listed>();
+  private moves = new Map<string, string>();
+  private records: Recovery[] = [];
+  private opened = new Map<string, string>();
+  private unlisted = new Set<string>();
+  private connection = '';
+  private denied = false;
+  private changed = false;
+  private statusListener?: (status: FolderStatus) => void;
+  readonly publishPaths = new Set<string>();
+  constructor(readonly folder: Folder, readonly shared: CheckedBackend, readonly device: LocalBackend, private owner = 'main') {
+    super(shared);
+  }
+  override get hasHistory() { return true; }
+  override get renamedPaths() { return Object.fromEntries(this.moves); }
+  override resolvePath(path: string) {
+    const visited = new Set<string>();
+    while (!this.files.has(path) && this.moves.has(path) && !visited.has(path)) {
+      visited.add(path); path = this.moves.get(path)!;
+    }
+    return path;
+  }
+  override async migrateNoteNames() { return 0; }
+  override async migrateMarkdownLayout() { return 0; }
+  get status(): FolderStatus {
+    const pending = this.records.filter(r => r.kind === 'pending').length;
+    const conflicts = this.records.filter(r => r.kind === 'conflict').length;
+    const reconnect = this.denied || (!!this.connection && !pending);
+    const label = conflicts ? '競合あり' : reconnect ? '再接続が必要' : pending ? '端末に保存・反映待ち' : 'フォルダに保存済み';
+    return { label, pending, conflicts, reconnect, records: [...this.records], detail: this.connection };
+  }
+  onStatus(listener: (status: FolderStatus) => void) {
+    this.statusListener = listener; listener(this.status);
+    return () => { this.statusListener = undefined; };
+  }
+  private failed(error: unknown) {
+    this.denied = String(error).includes('PURE_RECONNECT');
+    this.connection = this.denied ? 'アクセス権を確認し、元のフォルダを選び直してください。' : '接続とファイルのダウンロード状況を確認してください。';
+  }
+  private async locked<T>(task: () => Promise<T>) {
+    return workspaceLock('pure-folder:' + this.folder.id, async () => {
+      const bytes = await this.device.read('index.json');
+      if (bytes) {
+        const state = JSON.parse(decode(bytes)) as Index;
+        if (state.root !== folderKey(this.folder)) throw new Error('別のフォルダの記録は使用できません。');
+        this.files = new Map(state.files.map(item => [folderPath(item.path), item]));
+        this.moves = new Map(state.aliases); this.records = state.records;
+      }
+      try { return await task(); }
+      finally {
+        if (this.changed) await this.commitIndex();
+        this.statusListener?.(this.status);
+      }
+    });
+  }
+  private async commitIndex() {
+    const state: Index = { root: folderKey(this.folder), files: [...this.files.values()], records: this.records, aliases: [...this.moves] };
+    await this.device.write('index.json', encode(JSON.stringify(state)));
+    this.changed = false;
+  }
+  private async retain(bytes: Uint8Array) {
+    const hash = await sha256(bytes);
+    await this.device.write(object(hash), bytes);
+    return hash;
+  }
+  private async original(hash: string) {
+    const bytes = await this.device.read(object(hash));
+    if (!bytes || await sha256(bytes) !== hash) throw new Error('端末内の保存内容を確認できません。');
+    return bytes;
+  }
+  private async cache(path: string, bytes: Uint8Array, updatedAt = Date.now(), retainedHash?: string) {
+    const old = this.files.get(path);
+    const hash = retainedHash ?? await sha256(bytes);
+    if (old?.hash === hash && (old.note || asset(path))) return;
+    if (!retainedHash && old?.hash !== hash) await this.device.write(object(hash), bytes);
+    const file: Listed = { path, hash, updatedAt };
+    if (!asset(path)) {
+      const text = editorText(bytes, path);
+      file.note = { path, updatedAt, title: noteTitle(text, filenameTitle(path)), excerpt: text.replace(/\s+/g, ' ').slice(0, 100),
+        tags: extractTags(text), publication: publicationDocument(decode(bytes)).publication };
+    }
+    this.files.set(path, file); this.changed = true;
+  }
+  // The picker must pass a real list operation before taking over the editor.
+  // At startup a revoked bookmark can still open the private copy for recovery.
+  override async initialize(requireAccess = false) {
+    await this.reloadSharedState();
+    if (requireAccess) await this.refresh();
+  }
+  override async reloadSharedState() { await this.locked(async () => {}); }
+  override async refresh() {
+    return this.locked(async () => {
+      let rows: LocalFile[];
+      try { rows = await this.shared.list(); }
+      catch (error) { this.unlisted.clear(); this.failed(error); throw new Error(this.connection); }
+      this.connection = ''; this.denied = false;
+      const live = new Set(rows.map(row => row.path));
+      const candidates = new Map<string, string | null>();
+      // Absence in a listing is inconclusive. Never propagate it as a deletion.
+      for (const row of rows) {
+        const id = noteId(row.path);
+        if (id) candidates.set(id, candidates.has(id) ? null : row.path);
+        const old = this.files.get(folderPath(row.path));
+        if (old && old.stamp === row.stamp && old.updatedAt === row.updatedAt) continue;
+        const next = { ...old, ...row };
+        if (next.note) next.note = { ...next.note, updatedAt: row.updatedAt };
+        this.files.set(row.path, next); this.changed = true;
+      }
+      // Another device can send the new name before the old one disappears.
+      // Follow a unique ID only after a direct check, never delete either file.
+      const recheck = new Set<string>();
+      let checks = 0;
+      for (const [path, previous] of this.files) {
+        if (live.has(path) || asset(path) || !rows.length) continue;
+        const id = noteId(path), next = id && candidates.get(id);
+        if (this.records.some(r => r.path === path && r.kind !== 'deleted')) continue;
+        // For an external removal, require two non-empty listings AND a
+        // confirmed direct miss. Keep a local restore point, never a tombstone.
+        recheck.add(path);
+        if (!next && (!this.unlisted.has(path) || checks++ >= 8)) continue;
+        try {
+          if (await this.shared.read(path) !== null) continue;
+          if (next) this.moves.set(path, next);
+          else if (previous.hash && !this.records.some(r => r.path === path && r.hash === previous.hash)) {
+            this.records.unshift({ id: crypto.randomUUID(), path, hash: previous.hash, expected: previous.hash,
+              kind: 'deleted', owner: this.owner, time: Date.now() });
+          }
+          this.files.delete(path); this.changed = true;
+        } catch (error) { this.failed(error); }
+      }
+      this.unlisted = recheck;
+      return this.changed;
+    });
+  }
+  override async listNotes(checkDisk = true) {
+    if (checkDisk) await this.refresh().catch(() => false);
+    const notes = new Map<string, Note>();
+    for (const item of this.files.values()) {
+      if (asset(item.path)) continue;
+      notes.set(item.path, item.note ?? { path: item.path, updatedAt: item.updatedAt, title: filenameTitle(item.path), tags: [], excerpt: '' });
+    }
+    for (const record of this.records) {
+      if (record.kind !== 'pending' || asset(record.path) || record.owner !== this.owner) continue;
+      const text = editorText(await this.original(record.hash), record.path);
+      notes.set(record.path, { ...notes.get(record.path), path: record.path, updatedAt: record.time,
+        title: noteTitle(text, filenameTitle(record.path)), tags: extractTags(text), excerpt: text.slice(0, 100) });
+    }
+    const result = [...notes.values()];
+    if (this.paper) result.push(...await this.paper.listNotes());
+    return result.sort((a, b) => b.updatedAt - a.updatedAt || a.path.localeCompare(b.path, 'ja'));
+  }
+  private own(path: string) {
+    return this.records.find(r => r.path === path && r.owner === this.owner && r.kind !== 'deleted');
+  }
+  private async fetchBytes(path: string) {
+    const item = this.files.get(path);
+    try {
+      const bytes = await this.shared.read(folderPath(path));
+      if (bytes) { await this.cache(path, bytes, item?.updatedAt); return bytes; }
+      if (!item) return null;
+      this.connection = '記事または画像を確認できません。変更は元の場所に再作成せず、端末に保護します。';
+    } catch (error) { this.failed(error); }
+    if (item?.hash) return this.original(item.hash);
+    throw new Error(this.connection);
+  }
+  override async readNote(path: string) {
+    if (isPaperPath(path)) return super.readNote(path);
+    return this.locked(async () => {
+      path = this.resolvePath(folderPath(path));
+      const record = this.own(path);
+      if (record) return editorText(await this.original(record.hash), path);
+      const bytes = await this.fetchBytes(path);
+      if (!bytes) return null;
+      this.opened.set(path, await sha256(bytes));
+      return editorText(bytes, path);
+    });
+  }
+  baseline(path: string) { return this.own(path)?.expected ?? this.opened.get(path); }
+  resumeDraft(path: string, base: string) {
+    if (base === 'absent' || /^[a-f0-9]{64}$/.test(base)) this.opened.set(path, base);
+  }
+  async inspect(path: string) {
+    return this.locked(async () => {
+      const bytes = await this.shared.read(folderPath(path));
+      if (!bytes) throw new Error('記事を取得できません。');
+      await this.cache(path, bytes, this.files.get(path)?.updatedAt);
+      return publicationDocument(decode(bytes)).publication;
+    });
+  }
+  private async stage(path: string, bytes: Uint8Array, expected: string, target?: string) {
+    const record = this.own(path);
+    const hash = await this.retain(bytes);
+    const entry: Recovery = { id: record?.id ?? crypto.randomUUID(), path, hash, owner: this.owner, time: Date.now(),
+      kind: record?.kind ?? 'pending', expected: record?.expected ?? expected, target };
+    this.records = [entry, ...this.records.filter(r => r !== record)];
+    await this.commitIndex();
+    return entry;
+  }
+  private async writeIfCurrent(path: string, bytes: Uint8Array, expected: string) {
+    const current = await this.shared.read(path);
+    const actual = current ? await sha256(current) : 'absent';
+    if (current && actual === await sha256(bytes)) return;
+    if (actual !== expected) throw conflict();
+    await this.shared.writeChecked(path, bytes, expected);
+  }
+  private async ensureAssets(bytes: Uint8Array, path: string, expected?: string) {
+    const images = new Set<string>();
+    mapImagePaths(editorText(bytes, path), value => {
+      if (/^assets\/[^/]+\.webp$/i.test(value)) images.add(folderPath(value));
+      return value;
+    });
+    // Existing references are already on disk. Don't fetch an entire photo
+    // essay on every keystroke; verify only inserted images before the article.
+    if (images.size && expected && expected !== 'absent') {
+      const previous = await this.original(expected);
+      mapImagePaths(editorText(previous, path), value => { images.delete(value); return value; });
+    }
+    for (const image of images) {
+      const staged = this.records.find(entry => entry.path === image && entry.kind !== 'deleted');
+      if (staged && !await this.apply(staged)) throw new Error('画像の反映待ちです。');
+      if (!await this.shared.read(image)) throw new Error('画像の反映待ちです。');
+    }
+  }
+  private async rename(record: Recovery, target: string, bytes: Uint8Array) {
+    const { path, expected } = record;
+    const moves = new Map([[path, target]]);
+    const source = await this.shared.read(path);
+    const existing = await this.shared.read(target);
+    const renamed = encode(renameNoteLinks(decode(bytes), path, moves));
+    const matching = existing && await sha256(existing) === await sha256(renamed);
+    if (existing && !matching || !source && !matching || source && await sha256(source) !== expected) throw conflict();
+    if (!existing) await this.shared.writeChecked(target, renamed, 'absent');
+    // A title change is an explicit edit. Check inbound links before removing
+    // the old name. An interrupted pass leaves both files recoverable.
+    for (const item of await this.shared.list()) {
+      if (asset(item.path) || item.path === path || item.path === target) continue;
+      const original = await this.shared.read(folderPath(item.path));
+      if (!original) throw new Error('リンク先を確認できません。');
+      const previous = decode(original), next = renameNoteLinks(previous, item.path, moves);
+      if (next === previous) continue;
+      await this.shared.writeChecked(item.path, encode(next), await sha256(original));
+      await this.cache(item.path, encode(next));
+    }
+    const confirmed = await this.shared.read(target);
+    if (!confirmed || await sha256(confirmed) !== await sha256(renamed)) throw conflict();
+    if (source) await this.shared.removeChecked(path, expected);
+    this.moves.set(path, target); this.files.delete(path); this.opened.delete(path);
+    return renamed;
+  }
+  private async apply(record: Recovery) {
+    if (record.kind !== 'pending') return false;
+    const path = record.path;
+    const dest = record.target ?? path;
+    let bytes = await this.original(record.hash);
+    try {
+      if (!asset(path)) await this.ensureAssets(bytes, path, record.expected);
+      if (record.target) bytes = await this.rename(record, record.target, bytes);
+      else await this.writeIfCurrent(path, bytes, record.expected);
+    } catch (error) {
+      if (String(error).includes('PURE_CONFLICT')) record.kind = 'conflict';
+      else this.failed(error);
+      this.changed = true;
+      return false;
+    }
+    await this.cache(dest, bytes, Date.now(), record.target ? undefined : record.hash);
+    this.opened.set(dest, this.files.get(dest)!.hash!);
+    this.records = this.records.filter(r => r !== record); this.changed = true;
+    if (!asset(path)) this.publishPaths.add(dest);
+    this.connection = ''; this.denied = false;
+    return true;
+  }
+  async retry() {
+    await this.locked(async () => {
+      for (const entry of [...this.records].sort((a, b) => Number(asset(b.path)) - Number(asset(a.path)))) {
+        if (entry.kind === 'pending' && this.records.includes(entry)) await this.apply(entry);
+      }
+    });
+    this.emit({ type: 'files' });
+  }
+  override async createNote(name: string) {
+    const path = namedNotePath(name, crypto.randomUUID().replaceAll('-', ''));
+    await this.locked(async () => { await this.stage(path, encode(''), 'absent'); });
+    return path;
+  }
+  override async saveNote(path: string, text: string, expectedText?: string) {
+    if (isPaperPath(path)) return super.saveNote(path, text, expectedText);
+    await this.storeEdit(path, text, expectedText, false);
+  }
+  override async saveNamedNote(path: string, text: string, expectedText?: string) {
+    if (isPaperPath(path)) { await super.saveNote(path, text, expectedText); return path; }
+    return this.storeEdit(path, text, expectedText, true);
+  }
+  private async storeEdit(path: string, text: string, expectedText: string | undefined, rename: boolean) {
+    const result = await this.locked(async () => {
+      path = this.resolvePath(folderPath(path));
+      const pending = this.own(path);
+      const expected = this.baseline(path) ?? 'absent';
+      const previous = expected === 'absent' ? undefined : await this.original(expected);
+      const publication = previous && publicationDocument(decode(previous)).publication;
+      const bytes = encode(withPublication(toDisk(toMarkdown(text), path), publication));
+      const id = noteId(path);
+      const title = noteTitle(text, filenameTitle(path));
+      const changedTitle = previous && noteTitle(editorText(previous, path), filenameTitle(path)) !== title;
+      const next = rename && id && changedTitle ? namedNotePath(title, id, path) : path;
+      const target = sameName(next) !== sameName(path) ? next : undefined;
+      const entry = await this.stage(path, bytes, expected, target);
+      if (!pending && previous && expectedText !== undefined && toMarkdown(editorText(previous, path)) !== toMarkdown(expectedText)) {
+        entry.kind = 'conflict'; this.changed = true;
+      }
+      return await this.apply(entry) ? target ?? path : path;
+    });
+    this.emit({ type: 'files' });
+    return result;
+  }
+  override async saveImage(bytes: Uint8Array) {
+    const path = `assets/img_${Date.now()}_${(await sha256(bytes)).slice(0, 10)}.webp`;
+    await this.locked(async () => { await this.apply(await this.stage(path, bytes, 'absent')); });
+    return path;
+  }
+  override async imageUrl(path: string) {
+    if (!asset(folderPath(path))) throw new Error('画像パスが不正です。');
+    const bytes = await this.locked(async () => {
+      const record = this.records.find(r => r.path === path);
+      return record ? this.original(record.hash) : this.fetchBytes(path);
+    });
+    if (!bytes) throw new Error('画像が見つかりません。');
+    return URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: 'image/webp' }));
+  }
+  override async setPublication(path: string, publication: Publication) {
+    await this.locked(async () => {
+      if (this.records.some(r => r.path === path && r.kind !== 'deleted')) throw new Error('未反映の変更を確認してください。');
+      const current = await this.shared.read(folderPath(path));
+      if (!current) throw new Error('記事を取得できません。');
+      const expected = await sha256(current);
+      if (this.opened.has(path) && this.opened.get(path) !== expected) throw new Error('記事が変更されました。再読み込みしてください。');
+      const bytes = encode(withPublication(publicationDocument(decode(current)).body, publication));
+      await this.shared.writeChecked(path, bytes, expected);
+      await this.cache(path, bytes); this.opened.set(path, await sha256(bytes)); this.publishPaths.add(path);
+    });
+    this.emit({ type: 'files' });
+  }
+  override async deleteNote(path: string) {
+    const backup = await this.locked(async () => {
+      if (!/\.md$/i.test(folderPath(path)) || this.records.some(r => r.path === path && r.kind !== 'deleted')) throw new Error('未反映の変更を確認してください。');
+      const bytes = await this.shared.read(path);
+      if (!bytes) throw new Error('削除する記事を確認できません。');
+      const hash = await this.retain(bytes), id = crypto.randomUUID();
+      if (this.opened.has(path) && this.opened.get(path) !== hash) throw new Error('外部で変更されています。削除前に確認してください。');
+      this.records.unshift({ id, path, hash, expected: hash, kind: 'deleted', owner: this.owner, time: Date.now() });
+      await this.commitIndex();
+      await this.shared.removeChecked(path, hash); this.files.delete(path); this.opened.delete(path); this.changed = true;
+      return id;
+    });
+    this.emit({ type: 'files' });
+    return backup;
+  }
+  async recoveryBytes(id: string) {
+    const entry = this.records.find(r => r.id === id);
+    if (!entry) throw new Error('退避したデータを確認できません。');
+    return this.original(entry.hash);
+  }
+  async recover(id: string, asCopy = true) {
+    const dest = await this.locked(async () => {
+      const entry = this.records.find(r => r.id === id);
+      if (!entry || asset(entry.path)) throw new Error('退避した記事を確認できません。');
+      const bytes = await this.original(entry.hash);
+      const destination = asCopy ? namedNotePath(filenameTitle(entry.path) + '（復元）', crypto.randomUUID().replaceAll('-', ''), entry.path) : entry.path;
+      const clean = encode(publicationDocument(decode(bytes)).body);
+      await this.ensureAssets(clean, destination);
+      await this.shared.writeChecked(destination, clean, 'absent');
+      await this.cache(destination, clean);
+      this.records = this.records.filter(r => r.id !== id); this.changed = true;
+      return destination;
+    });
+    this.emit({ type: 'files' });
+    return dest;
+  }
+  override async restoreNote(_path: string, backup: string) { await this.recover(backup, false); }
+}
