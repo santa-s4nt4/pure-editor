@@ -16,6 +16,8 @@ import { mediaLine } from './media';
 import { markdownTables, TableWidget } from './table-preview';
 import { scrollIndicator } from './scrollbar';
 import { dataImageBlob } from './image-data';
+import { codeLanguage } from './code-languages';
+import { codeLines, codeTokens, CopyCode, decorateCodeLine } from './code-blocks';
 
 export interface EditorOptions {
   parent: HTMLElement;
@@ -31,6 +33,7 @@ export interface EditorOptions {
 }
 
 const highlighting = HighlightStyle.define([
+  ...codeTokens,
   { tag: tags.heading1, class: 'cm-heading-1' },
   { tag: tags.heading2, class: 'cm-heading-2' },
   { tag: tags.heading3, class: 'cm-heading-3' },
@@ -230,7 +233,7 @@ function analyzeDocument(state: EditorState) {
   const tree = parser.parse(text);
   const excluded = protectedRanges(text, false, tree);
   const references = scanReferences(text, tree);
-  return { text, excluded, references, byStart: new Map(references.map(ref => [ref.from, ref])) };
+  return { text, excluded, references, code: codeLines(state.doc, tree), byStart: new Map(references.map(ref => [ref.from, ref])) };
 }
 const documentInfo = StateField.define<ReturnType<typeof analyzeDocument>>({
   create: analyzeDocument,
@@ -238,9 +241,17 @@ const documentInfo = StateField.define<ReturnType<typeof analyzeDocument>>({
 });
 const bulletMarker = Decoration.replace({ widget: new BulletWidget() });
 
-function mediaExtension(storage: StorageManager, onReference: EditorOptions['onReference']): Extension {
+function inCode(state: EditorState, position: number) {
+  return state.field(documentInfo).code.has(state.doc.lineAt(position).number);
+}
+
+function mediaExtension({ storage, onReference, onError }: EditorOptions): Extension {
+  const copyButton = Decoration.widget({
+    widget: new CopyCode(({ state }, position) => state.field(documentInfo).code.get(state.doc.lineAt(position).number), onError),
+    side: 1,
+  });
   const decorate = (state: EditorState): DecorationSet => {
-    const { text, excluded, references, byStart } = state.field(documentInfo);
+    const { text, excluded, references, byStart, code } = state.field(documentInfo);
     const decorations: { from: number; to: number; decoration: Decoration }[] = [];
     const intersectsSelection = ({ from, to }: { from: number; to: number }) =>
       state.selection.ranges.some(range => range.from <= to && range.to >= from);
@@ -263,6 +274,11 @@ function mediaExtension(storage: StorageManager, onReference: EditorOptions['onR
     // Lines, tables and literal ranges are ordered. Advance each cursor once per range.
     for (let number = 1; number <= state.doc.lines; number++) {
       const line = state.doc.line(number);
+      const block = code.get(number);
+      if (block) {
+        decorateCodeLine(block, line, !state.readOnly && intersectsSelection(line), copyButton, decorations);
+        continue;
+      }
       while (tableIndex < tableCount && hiddenMedia[tableIndex].to < line.from) tableIndex++;
       if (tableIndex < tableCount && hiddenMedia[tableIndex].from <= line.from && hiddenMedia[tableIndex].to >= line.to) continue;
       while (protectedIndex < excluded.length && excluded[protectedIndex].to <= line.from) protectedIndex++;
@@ -369,8 +385,8 @@ export function createEditor(options: EditorOptions): { view: EditorView; destro
     const number = line.number + direction;
     if (number < 1 || number > editor.state.doc.lines) return false;
     const next = editor.state.doc.line(number);
-    const excluded = editor.state.field(documentInfo).excluded;
-    const sourceMedia = (source: typeof line) => excluded.some(range => range.from <= source.from && range.to > source.from && !editor.state.doc.sliceString(range.from, range.from + 2).startsWith('![')) ? null : mediaLine(source.text);
+    const { excluded, code } = editor.state.field(documentInfo);
+    const sourceMedia = (source: typeof line) => code.has(source.number) || excluded.some(range => range.from <= source.from && range.to > source.from && !editor.state.doc.sliceString(range.from, range.from + 2).startsWith('![')) ? null : mediaLine(source.text);
     const media = sourceMedia(next);
     const currentMedia = sourceMedia(line);
     if (!media && !currentMedia) return false;
@@ -388,6 +404,7 @@ export function createEditor(options: EditorOptions): { view: EditorView; destro
   const applyCommittedShortcut = (editor: EditorView) => {
     if (disposed || !editor.state.selection.main.empty) return;
     const cursor = editor.state.selection.main.head;
+    if (inCode(editor.state, cursor)) return;
     const line = editor.state.doc.lineAt(cursor);
     if (editor.state.field(documentInfo).excluded.some(range => line.from >= range.from && line.from < range.to)) return;
     const before = editor.state.doc.sliceString(line.from, cursor);
@@ -449,9 +466,9 @@ export function createEditor(options: EditorOptions): { view: EditorView; destro
         completionScrollbar, listPrefixMeasurements,
         Prec.highest(keymap.of(completionKeymap)),
         EditorState.phrases.of({ Completions: 'タグの候補' }),
-        history(), markdown(), syntaxHighlighting(highlighting), EditorView.lineWrapping, drawSelection(), highlightActiveLine(), dropCursor(),
+        history(), markdown({ codeLanguages: codeLanguage }), syntaxHighlighting(highlighting), EditorView.lineWrapping, drawSelection(), highlightActiveLine(), dropCursor(),
         EditorView.scrollMargins.of(() => ({ top: 56, bottom: 24 })),
-        placeholder('ただ、書く。'), markdownTables, documentInfo, mediaExtension(options.storage, options.onReference), insertions, indentUnit.of('   '),
+        placeholder('ただ、書く。'), markdownTables, documentInfo, mediaExtension(options), insertions, indentUnit.of('   '),
         EditorView.contentAttributes.of({ 'aria-label': 'ノート本文', 'aria-multiline': 'true', spellcheck: 'false', autocapitalize: 'off', autocorrect: 'off' }),
         keymap.of([
           { key: 'ArrowUp', run: editor => enterMedia(editor, -1), shift: editor => enterMedia(editor, -1, true) },
@@ -459,7 +476,7 @@ export function createEditor(options: EditorOptions): { view: EditorView; destro
           indentWithTab, { key: 'Mod-s', run: () => { options.onSave(); return true; } }, ...defaultKeymap, ...historyKeymap,
         ]),
         EditorView.inputHandler.of((editor, from, to, text) => {
-          if (editor.composing) return false;
+          if (editor.composing || inCode(editor.state, from)) return false;
           if (text === '[') {
             const selected = editor.state.doc.sliceString(from, to);
             editor.dispatch({ changes: { from, to, insert: `[${selected}]` }, selection: { anchor: from + 1, head: from + 1 + selected.length }, userEvent: 'input.type' }); return true;
@@ -517,8 +534,13 @@ export function createEditor(options: EditorOptions): { view: EditorView; destro
             if (options.readOnly) { event.preventDefault(); return true; }
             const data = event.clipboardData;
             if (!data) return false;
-            const images = clipboardImageFiles(data);
             const { from, to } = editor.state.selection.main;
+            if (inCode(editor.state, from)) {
+              if (data.getData('text/plain') || data.getData('text/uri-list')) return false;
+              event.preventDefault();
+              return true;
+            }
+            const images = clipboardImageFiles(data);
             if (images.length) { event.preventDefault(); insertImages(images, from, editor, to); return true; }
             const html = data.getData('text/html');
             const fragment = html ? new DOMParser().parseFromString(html, 'text/html') : null;
@@ -547,7 +569,8 @@ export function createEditor(options: EditorOptions): { view: EditorView; destro
             const images = [...(event.dataTransfer?.files ?? [])].filter(file => file.type.startsWith('image/'));
             if (!images.length) return false;
             event.preventDefault();
-            insertImages(images, editor.posAtCoords({ x: event.clientX, y: event.clientY }) ?? editor.state.selection.main.head, editor);
+            const position = editor.posAtCoords({ x: event.clientX, y: event.clientY }) ?? editor.state.selection.main.head;
+            if (!inCode(editor.state, position)) insertImages(images, position, editor);
             return true;
           },
           click(event, editor) {

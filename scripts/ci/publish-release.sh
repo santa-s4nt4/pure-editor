@@ -40,6 +40,8 @@ python3 scripts/ci/artifacts.py verify-release
 notes="macOS and unsigned iOS packages. See build-info.json for the source commit and SHA-256 checksums."
 if [[ "$version" == 0.2.0 ]]; then
   notes=$(cat docs/release-notes-folder-mode.md)
+elif [[ -f "docs/release-notes-$version.md" ]]; then
+  notes=$(cat "docs/release-notes-$version.md")
 fi
 assets=(release/pure-macos.zip release/pure-ios-unsigned.ipa release/build-info.json)
 draft=$(gh release view "$tag" --json isDraft --jq '.isDraft' 2>/dev/null) || draft=''

@@ -9,7 +9,10 @@ export default defineConfig({
   build: {
     target: ['es2022', 'safari17'],
     sourcemap: true,
-    rollupOptions: { output: { manualChunks(id) { if (/node_modules\/(?:@codemirror|@lezer)\//.test(id)) return 'editor'; } } },
+    // Keep language-specific parsers in their lazy chunks, including on iPhone.
+    rollupOptions: { output: { manualChunks(id) {
+      if (/node_modules\/(?:@codemirror\/(?:state|view|commands|language|autocomplete|lang-markdown)|@lezer\/(?:common|highlight|lr|markdown))\//.test(id)) return 'editor';
+    } } },
   },
   test: { include: ['tests/**/*.test.ts'], environment: 'node' },
 });

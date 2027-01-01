@@ -1,0 +1,80 @@
+/* Keep the line fills translucent so the CodeMirror selection stays visible. */
+.cm-editor {
+  --code-size: .93em;
+  --code-border: 1px solid light-dark(#203a601a, #b1c8f122);
+  --code-gutter: clamp(.875rem, 2vw, 1.25rem);
+  &:has(.cm-activeLine.cm-code-line) .cm-cursor { font-size: var(--code-size); }
+  & .cm-line.cm-code-line {
+    font: var(--code-size)/1.7 ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
+    font-feature-settings: normal;
+    font-variant-ligatures: none;
+    letter-spacing: 0;
+    text-wrap: wrap;
+    padding-inline: var(--code-gutter);
+    border-inline: var(--code-border);
+    color: light-dark(#27364d, #e1e7f1);
+    background: light-dark(#2049870a, #080e1c57);
+  }
+  & .cm-code-first { border-block-start: var(--code-border); border-radius: .75rem .75rem 0 0; }
+  & .cm-code-last { border-block-end: var(--code-border); border-end-start-radius: .75rem; border-end-end-radius: .75rem; }
+  & .cm-line.cm-code-header {
+    position: relative;
+    padding-inline-end: 3.5rem;
+    background: light-dark(#20498710, #080e1c70);
+    border-block-end: var(--code-border);
+    line-height: 2.625rem;
+  }
+  & .cm-code-start { padding-block-start: .85em; }
+  & .cm-code-last.cm-code-body { padding-block-end: .85em; }
+  & .cm-code-footer:not(.cm-activeLine) { line-height: 1; }
+  & .cm-code-header button {
+    padding: 0;
+    vertical-align: middle;
+    -webkit-user-select: none;
+    user-select: none;
+    transition: color var(--motion-duration), background var(--motion-duration);
+    & svg { inline-size: 1.05rem; flex: none; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linejoin: round; stroke-linecap: round; }
+    &:disabled { opacity: 1; cursor: default; }
+  }
+  & .cm-language-label {
+    display: inline-flex;
+    align-items: center;
+    gap: .55rem;
+    max-inline-size: 100%;
+    font: 550 .8125rem/2.5rem system-ui, sans-serif;
+    color: light-dark(#425069, #d0d7e4);
+    & span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    & svg { color: light-dark(#3b63bc, #91b5ff); }
+    &:enabled:hover { color: var(--text-ink); }
+  }
+  & .cm-copy-code {
+    position: absolute;
+    inset-inline-end: calc(var(--code-gutter) - .5rem);
+    inset-block-start: 50%;
+    transform: translateY(-50%);
+    display: grid;
+    place-items: center;
+    inline-size: 2.125rem;
+    block-size: 2.125rem;
+    border-radius: .5rem;
+    color: light-dark(#5c6980, #abb6c8);
+    &:hover { color: var(--text-ink); background: var(--surface-hover); }
+  }
+  & .cm-copy-code.is-copied, & .cm-language-label .cm-icon-terminal {
+    color: light-dark(#007767, #76d9be);
+  }
+  & .cm-code-body {
+    & .cm-code { color: inherit; }
+    & .cm-syntax-keyword { color: light-dark(#8340a5, #d7a7ff); }
+    & .cm-syntax-string { color: light-dark(#087360, #87dcb8); }
+    & .cm-syntax-value { color: light-dark(#985100, #ffc184); }
+    & .cm-syntax-function { color: light-dark(#285dbe, #8ebaff); }
+    & .cm-syntax-name { color: light-dark(#ac365e, #ffa1b7); }
+    & .cm-syntax-operator { color: light-dark(#674cba, #b3b1ff); }
+    & .cm-syntax-comment { color: light-dark(#626f82, #a0adbf); }
+  }
+}
+@media (pointer: coarse) {
+  .cm-editor { --code-size: 1em; }
+  .cm-editor .cm-copy-code { inline-size: 2.75rem; block-size: 2.75rem; inset-inline-end: .125rem; }
+}

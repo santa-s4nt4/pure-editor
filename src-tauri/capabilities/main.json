@@ -13,6 +13,7 @@
     "dialog:allow-open",
     "dialog:allow-save",
     "clipboard-manager:allow-read-image",
+    "clipboard-manager:allow-write-text",
     "core:image:allow-size",
     "core:image:allow-rgba",
     "core:resources:allow-close",

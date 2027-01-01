@@ -21,6 +21,27 @@ it('URL、コード、画像、Markdownリンク、タスク、角括弧の外�
   }
 });
 
+it('コード内の添字や入力途中の角括弧はタグにせず、ブロック直後は再び候補を出す', async () => {
+  const complete = tagCompletion(() => ['読書']);
+  for (const source of [
+    '```js\nitems[読|]\n```',
+    '~~~unknown\n[読|]\n~~~',
+    '```python\nvalues[読|',
+    '    items[読|]',
+    '> ```ts\n> items[読|]\n> ```',
+  ]) {
+    const pos = source.indexOf('|');
+    const state = EditorState.create({ doc: source.replace('|', ''), selection: { anchor: pos } });
+    for (const explicit of [false, true]) {
+      expect(await complete(new CompletionContext(state, pos, explicit)), source).toBeNull();
+    }
+  }
+  const doc = '```js\nitems[読]\n```\n[読';
+  const state = EditorState.create({ doc, selection: { anchor: doc.length } });
+  const result = await complete(new CompletionContext(state, doc.length, false));
+  expect(result?.options.map(option => option.label)).toEqual(['読書']);
+});
+
 it('前方一致を優先し、頻度と部分一致で絞り、既存の表記を保持する', () => {
   expect(matchingTags(['本の感想', '読書', '読書', '読書メモ', '本の感想'], '書')).toEqual(['読書', '読書メモ']);
   expect(matchingTags(['myBook', 'Book', 'Book'], 'bo')).toEqual(['Book', 'myBook']);
