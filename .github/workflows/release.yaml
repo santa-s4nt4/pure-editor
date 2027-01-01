@@ -102,7 +102,7 @@ jobs:
     needs: verify
     if: ${{ !inputs.platform || inputs.platform == 'both' || inputs.platform == 'ios' }}
     runs-on: macos-15
-    timeout-minutes: 21
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -163,4 +163,9 @@ jobs:
         if: ${{ needs.macos.result == 'success' && needs.ios.result == 'success' && needs.ios-smoke.result == 'success' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: bash scripts/ci/publish-release.sh
+        shell: bash
+        run: |
+          if ! bash scripts/ci/publish-release.sh 2>&1 | tee "$RUNNER_TEMP/publish.log"; then
+            echo "::error::$(tail -8 "$RUNNER_TEMP/publish.log" | tr '\n' ' ')"
+            exit 1
+          fi

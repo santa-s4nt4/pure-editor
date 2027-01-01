@@ -50,7 +50,7 @@ import threading
 import time
 
 
-def simctl(*args, timeout=120):
+def simctl(*args, timeout=180):
     return subprocess.run(
         ["xcrun", "simctl", *args], check=True, timeout=timeout,
         stdout=subprocess.PIPE, text=True,
@@ -112,13 +112,26 @@ for runtime in catalog["runtimes"]:
             phones.append((version, model, identifier))
 if not phones:
     sys.exit("No iPhone simulator for iOS 17.5 or newer. Check xcrun simctl list runtimes.")
-_, model, runtime = max(phones, key=lambda p: (p[0], p[1].endswith(".iPhone-16"), p[1]))
+# Prefer the smaller iOS 18 runtime on hosted runners if installed.
+_, model, runtime = max(phones, key=lambda p: (p[0][0] == 18, p[0], p[1].endswith(".iPhone-16"), p[1]))
 print(f"Testing {model} with {runtime}")
 udid = simctl("create", "pure-webview-smoke", model, runtime)
 try:
-    simctl("bootstatus", udid, "-b", timeout=300)
-    simctl("install", udid, sys.argv[1])
+    simctl("bootstatus", udid, "-b", timeout=420)
     bundle = "jp.pure.webview-smoke"
+    # Installation on a fresh runtime may wait for SpringBoard and the
+    # installer service even after bootstatus reports that boot completed.
+    print("Installing smoke app")
+    try:
+        simctl("install", udid, sys.argv[1], timeout=360)
+    except (subprocess.TimeoutExpired, subprocess.CalledProcessError):
+        # A timeout does not tell us whether the install completed. This
+        # device was just created, so it cannot hold a previous test build.
+        try:
+            simctl("get_app_container", udid, bundle, "app")
+        except subprocess.CalledProcessError:
+            print("Retrying install on the booted simulator")
+            simctl("install", udid, sys.argv[1], timeout=300)
     data = Path(simctl("get_app_container", udid, bundle, "data"))
     handler = partial(SimpleHTTPRequestHandler, directory="dist")
     with ThreadingHTTPServer(("127.0.0.1", 0), handler) as http, ExitStack() as stack:
