@@ -22,7 +22,12 @@ function editorText(bytes: Uint8Array, path: string) {
 interface Listed extends LocalFile { hash?: string; note?: Note; stale?: boolean }
 export interface Recovery {
   id: string; path: string; hash: string; kind: 'pending' | 'conflict' | 'deleted';
+  // An explicit reload switched to the shared version. Keep this draft in
+  // recovery, independent of any subsequent edits to the shared version.
+  archived?: boolean;
+  manualRetry?: boolean;
   expected: string; owner: string; target?: string; time: number;
+  writtenTarget?: { path: string; hash: string };
 }
 interface Index {
   root: string; files: Listed[]; records: Recovery[]; aliases: [string, string][];
@@ -38,11 +43,13 @@ export class FolderStorage extends StorageManager {
   private moves = new Map<string, string>();
   private records: Recovery[] = [];
   private opened = new Map<string, string>();
+  private readonly unverified = new Set<string>();
   private unlisted = new Set<string>();
   private connection = '';
   private denied = false;
   private changed = false;
   private readonly imageReads = new Map<string, Promise<Uint8Array>>();
+  private readonly cachingImages = new Map<string, Uint8Array>();
   private lastChecked = '';
   private readonly imageQueue: (() => void)[] = [];
   private downloading = 0;
@@ -139,6 +146,25 @@ export class FolderStorage extends StorageManager {
       catch (error) { this.unlisted.clear(); this.failed(error); throw new Error(this.connection); }
       this.connection = partial ? '一部のファイルは取得待ちです。自動で再確認します。' : '';
       this.denied = false;
+      // Files may return the same Japanese filename in NFC or NFD on
+      // different scans. Keep the path of the open editor and its journal.
+      // Preserve both paths if the provider explicitly lists both spellings.
+      const names = new Map<string, string | null>();
+      for (const path of this.files.keys()) {
+        const key = path.normalize('NFC');
+        names.set(key, names.has(key) ? null : path);
+      }
+      const distinct = new Set<string>(), ambiguous = new Set<string>();
+      for (const { path } of rows) {
+        const key = path.normalize('NFC');
+        if (distinct.has(key)) ambiguous.add(key);
+        distinct.add(key);
+      }
+      rows = rows.map(row => {
+        const key = row.path.normalize('NFC');
+        const known = !ambiguous.has(key) && names.get(key);
+        return known && known !== row.path ? { ...row, path: known } : row;
+      });
       const live = new Set(rows.map(row => row.path));
       const candidates = new Map<string, string | null>();
       // Absence in a listing is inconclusive. Never propagate it as a deletion.
@@ -163,7 +189,7 @@ export class FolderStorage extends StorageManager {
       for (const [path, previous] of this.files) {
         if (live.has(path) || asset(path) || !rows.length) continue;
         const id = noteId(path), next = id && candidates.get(id);
-        if (this.records.some(r => r.path === path && r.kind !== 'deleted')) continue;
+        if (this.records.some(r => r.path === path && !r.archived && r.kind !== 'deleted')) continue;
         // For an external removal, require two non-empty listings AND a
         // confirmed direct miss. Keep a local restore point, never a tombstone.
         recheck.add(path);
@@ -188,6 +214,9 @@ export class FolderStorage extends StorageManager {
   // opened notes in small batches, without eagerly downloading a whole library.
   async refreshMetadata(limit = 6, visible: readonly string[] = []) {
     const targets = new Set(visible);
+    for (const record of this.records) {
+      if (record.kind === 'pending' && record.writtenTarget) targets.add(record.writtenTarget.path);
+    }
     const pending = [...this.files.values()].filter(file =>
       !asset(file.path) && (file.stale && file.note || targets.has(file.path)) && !this.own(file.path))
       .sort((a, b) => b.updatedAt - a.updatedAt);
@@ -221,6 +250,14 @@ export class FolderStorage extends StorageManager {
     for (const record of this.records) {
       if (record.kind !== 'pending' || asset(record.path) || record.owner !== this.owner) continue;
       const text = editorText(await this.original(record.hash), record.path);
+      // Until the old name is removed the editor still owns its draft there.
+      // Suppress only the exact destination we wrote, never a title/ID match alone.
+      const written = record.writtenTarget;
+      if (written && written.path === record.target && noteId(record.path) && noteId(record.path) === noteId(written.path)
+        && this.files.get(record.path)?.hash === record.expected && this.files.get(written.path)?.hash === written.hash
+        && !this.records.some(other => other.path === written.path && other.kind !== 'deleted')) {
+        notes.delete(written.path);
+      }
       notes.set(record.path, { ...notes.get(record.path), path: record.path, updatedAt: record.time,
         title: noteTitle(text, filenameTitle(record.path)), tags: extractTags(text), excerpt: text.slice(0, 100) });
     }
@@ -229,17 +266,27 @@ export class FolderStorage extends StorageManager {
     return result.sort((a, b) => b.updatedAt - a.updatedAt || a.path.localeCompare(b.path, 'ja'));
   }
   private own(path: string) {
-    return this.records.find(r => r.path === path && r.owner === this.owner && r.kind !== 'deleted');
+    return this.records.find(r => r.path === path && !r.archived && r.owner === this.owner && r.kind !== 'deleted');
+  }
+  articleState(path: string) {
+    return this.own(path)?.kind ?? (this.unverified.has(path) ? 'cached' : 'shared');
   }
   private async fetchBytes(path: string) {
     const item = this.files.get(path);
     try {
       const bytes = await this.shared.read(folderPath(path));
-      if (bytes) { await this.cache(path, bytes, item?.updatedAt); return bytes; }
+      if (bytes) {
+        await this.cache(path, bytes, item?.updatedAt);
+        this.unverified.delete(path);
+        return bytes;
+      }
       if (!item) return null;
       this.connection = '記事または画像を確認できません。変更は元の場所に再作成せず、端末に保護します。';
     } catch (error) { this.failed(error); }
-    if (item?.hash) return this.original(item.hash);
+    if (item?.hash) {
+      this.unverified.add(path);
+      return this.original(item.hash);
+    }
     throw new Error(this.connection);
   }
   // A hover must not advance an editor's conflict baseline or consume a pending
@@ -252,12 +299,33 @@ export class FolderStorage extends StorageManager {
     const bytes = hash ? await this.original(hash) : await this.shared.read(path);
     return bytes ? editorText(bytes, path) : null;
   }
-  override async readNote(path: string, accept = () => true) {
+  override async readNote(path: string, accept = () => true, manual = false) {
     if (isPaperPath(path)) return super.readNote(path);
     return this.locked(async () => {
       path = this.resolvePath(folderPath(path));
       const record = this.own(path);
-      if (record) return editorText(await this.original(record.hash), path);
+      if (record) {
+        const draft = editorText(await this.original(record.hash), path);
+        if (!manual) return draft;
+        // Never hide a newer shared article behind a local conflict forever.
+        // A failed read or a still-unmodified base must not replace the draft.
+        let remote: Uint8Array | null;
+        try { remote = await this.shared.read(path); }
+        catch (error) { this.failed(error); throw new Error(this.connection + '端末の下書きを保持しています。'); }
+        if (!remote && record.expected === 'absent') return draft;
+        if (!remote) throw new Error('共有先に記事が見つかりません。端末の下書きを保持しています。');
+        const hash = await sha256(remote);
+        if (hash === record.expected && hash !== record.hash) return draft;
+        const content = editorText(remote, path);
+        await this.cache(path, remote, this.files.get(path)?.updatedAt);
+        if (!accept()) return draft;
+        if (hash === record.hash) this.records = this.records.filter(r => r !== record);
+        else { record.kind = 'conflict'; record.archived = true; }
+        this.changed = true;
+        this.unverified.delete(path);
+        this.opened.set(path, hash);
+        return content;
+      }
       const bytes = await this.fetchBytes(path);
       if (!bytes) return null;
       const hash = await sha256(bytes);
@@ -281,7 +349,8 @@ export class FolderStorage extends StorageManager {
     const record = this.own(path);
     const hash = await this.retain(bytes);
     const entry: Recovery = { id: record?.id ?? crypto.randomUUID(), path, hash, owner: this.owner, time: Date.now(),
-      kind: record?.kind ?? 'pending', expected: record?.expected ?? expected, target };
+      kind: record?.kind ?? 'pending', expected: record?.expected ?? expected, target, writtenTarget: record?.writtenTarget,
+      manualRetry: record?.manualRetry || this.unverified.has(path) };
     this.records = [entry, ...this.records.filter(r => r !== record)];
     await this.commitIndex();
     return entry;
@@ -317,27 +386,42 @@ export class FolderStorage extends StorageManager {
     }
   }
   private async rename(record: Recovery, target: string, bytes: Uint8Array) {
-    const { path, expected } = record;
+    const { path, expected, writtenTarget } = record;
     const moves = new Map([[path, target]]);
-    const source = await this.shared.read(path);
     const existing = await this.shared.read(target);
     const renamed = encode(renameNoteLinks(decode(bytes), path, moves));
-    const matching = existing && await sha256(existing) === await sha256(renamed);
-    if (existing && !matching || !source && !matching || source && await sha256(source) !== expected) throw conflict();
-    if (!existing) await this.shared.writeChecked(target, renamed, 'absent');
-    // A title change is an explicit edit. Check inbound links before removing
-    // the old name. An interrupted pass leaves both files recoverable.
+    const hash = await sha256(renamed);
+    const existingHash = existing ? await sha256(existing) : undefined;
+    // An identical pre-existing file is not proof that this edit created it.
+    if (existingHash !== writtenTarget?.hash) throw conflict();
+    // A provider can list a placeholder but fail to read it. Finish all reads
+    // first, so an unavailable sibling cannot leave a second article behind.
+    const links: { path: string; bytes: Uint8Array; expected: string }[] = [];
+    const from = path.normalize('NFC'), to = target.normalize('NFC');
     for (const item of await this.shared.list()) {
-      if (asset(item.path) || item.path === path || item.path === target) continue;
+      const name = item.path.normalize('NFC');
+      if (asset(item.path) || name === from || name === to) continue;
       const original = await this.shared.read(folderPath(item.path));
       if (!original) throw new Error('リンク先を確認できません。');
       const previous = decode(original), next = renameNoteLinks(previous, item.path, moves);
       if (next === previous) continue;
-      await this.shared.writeChecked(item.path, encode(next), await sha256(original));
-      await this.cache(item.path, encode(next));
+      links.push({ path: item.path, bytes: encode(next), expected: await sha256(original) });
+    }
+    // The source may have changed while a provider downloaded the other notes.
+    const source = await this.shared.read(path);
+    if (source ? await sha256(source) !== expected : existingHash !== hash) throw conflict();
+    if (existingHash !== hash) {
+      await this.shared.writeChecked(target, renamed, existingHash ?? 'absent');
+      record.writtenTarget = { path: target, hash };
+      await this.cache(target, renamed);
+      await this.commitIndex();
+    }
+    for (const link of links) {
+      await this.shared.writeChecked(link.path, link.bytes, link.expected);
+      await this.cache(link.path, link.bytes);
     }
     const confirmed = await this.shared.read(target);
-    if (!confirmed || await sha256(confirmed) !== await sha256(renamed)) throw conflict();
+    if (!confirmed || await sha256(confirmed) !== hash) throw conflict();
     if (source) await this.shared.removeChecked(path, expected);
     this.moves.set(path, target); this.files.delete(path); this.opened.delete(path);
     return renamed;
@@ -348,6 +432,8 @@ export class FolderStorage extends StorageManager {
     const dest = record.target ?? path;
     let bytes = await this.original(record.hash);
     try {
+      // A further title edit must not fork a partially completed move again.
+      if (record.writtenTarget && record.writtenTarget.path !== record.target) throw conflict();
       if (!asset(path)) await this.ensureAssets(bytes, path, record.expected);
       if (record.target) bytes = await this.rename(record, record.target, bytes);
       else await this.writeIfCurrent(path, bytes, record.expected);
@@ -358,6 +444,7 @@ export class FolderStorage extends StorageManager {
       return false;
     }
     await this.cache(dest, bytes, Date.now(), record.target ? undefined : record.hash);
+    this.unverified.delete(path); this.unverified.delete(dest);
     this.opened.set(dest, this.files.get(dest)!.hash!);
     this.records = this.records.filter(r => r !== record); this.changed = true;
     if (!asset(path)) this.publishPaths.add(dest);
@@ -402,6 +489,9 @@ export class FolderStorage extends StorageManager {
       if (!pending && previous && expectedText !== undefined && toMarkdown(editorText(previous, path)) !== toMarkdown(expectedText)) {
         entry.kind = 'conflict'; this.changed = true;
       }
+      // The provider did not confirm the displayed copy. Stage locally and
+      // let an explicit retry check the original hash before any cloud write.
+      if (entry.manualRetry) return path;
       return await this.apply(entry) ? target ?? path : path;
     });
     this.emit({ type: 'files' });
@@ -426,6 +516,8 @@ export class FolderStorage extends StorageManager {
   private async readImage(path: string, reload: boolean): Promise<Uint8Array> {
     const staged = this.records.find(r => r.path === path && r.kind !== 'deleted');
     if (staged) return this.original(staged.hash);
+    const recent = this.cachingImages.get(path);
+    if (!reload && recent) return recent;
     const item = this.files.get(path);
     if (!reload && item?.hash && item.stamp && !item.stale) {
       try { return await this.original(item.hash); } catch { /* Refill from the provider. */ }
@@ -440,13 +532,19 @@ export class FolderStorage extends StorageManager {
       if (item?.hash && !reload) return this.original(item.hash);
       throw new Error('画像をまだ取得できません。');
     }
-    if (item?.hash && !item.stale && reload && await sha256(bytes) === item.hash) return bytes;
-    await this.locked(async () => {
+    // Once the provider supplied the image, a slow scan or a full cache must
+    // not keep it off screen. Bound the queue while a folder scan holds the lock.
+    if (!recent && this.cachingImages.size >= 6) return bytes;
+    this.cachingImages.set(path, bytes);
+    void this.locked(async () => {
       const current = this.files.get(path);
-      if (current?.stamp !== item?.stamp || current?.updatedAt !== item?.updatedAt ||
+      if (this.cachingImages.get(path) !== bytes || current?.stamp !== item?.stamp || current?.updatedAt !== item?.updatedAt ||
           this.records.some(r => r.path === path)) return;
+      if (reload && !current?.stale && current?.hash && await sha256(bytes) === current.hash) return;
       const hash = await this.retain(bytes);
       await this.cache(path, bytes, current?.updatedAt, hash);
+    }).catch(() => { /* The display cache is optional. */ }).finally(() => {
+      if (this.cachingImages.get(path) === bytes) this.cachingImages.delete(path);
     });
     return bytes;
   }
@@ -466,7 +564,7 @@ export class FolderStorage extends StorageManager {
   }
   override async setPublication(path: string, publication: Publication) {
     await this.locked(async () => {
-      if (this.records.some(r => r.path === path && r.kind !== 'deleted')) throw new Error('未反映の変更を確認してください。');
+      if (this.records.some(r => r.path === path && !r.archived && r.kind !== 'deleted')) throw new Error('未反映の変更を確認してください。');
       const current = await this.shared.read(folderPath(path));
       if (!current) throw new Error('記事を取得できません。');
       const expected = await sha256(current);
@@ -479,7 +577,7 @@ export class FolderStorage extends StorageManager {
   }
   override async deleteNote(path: string) {
     const backup = await this.locked(async () => {
-      if (!/\.md$/i.test(folderPath(path)) || this.records.some(r => r.path === path && r.kind !== 'deleted')) throw new Error('未反映の変更を確認してください。');
+      if (!/\.md$/i.test(folderPath(path)) || this.records.some(r => r.path === path && !r.archived && r.kind !== 'deleted')) throw new Error('未反映の変更を確認してください。');
       const bytes = await this.shared.read(path);
       if (!bytes) throw new Error('削除する記事を確認できません。');
       const hash = await this.retain(bytes), id = crypto.randomUUID();

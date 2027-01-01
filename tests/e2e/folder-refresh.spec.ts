@@ -223,3 +223,78 @@ test('再取得を待っている間に入力した文章は古い応答で消�
   await expect(editor).toContainText('入力中の下書き');
   expect((await disk(page)).shared['日記.md']).toContain('別端末');
 });
+
+test('競合後の手動再読み込みで共有先の本文に切り替え、記事を増やさず下書きを保護する', async ({ page, isMobile }) => {
+  const path = '日記--' + 'a'.repeat(32) + '.md';
+  const remote = '# 日記\n\n別端末で確定した本文';
+  await selectFolder(page, !!isMobile, { [path]: '# 日記\n\n元の本文' });
+  await button(page, '日記').click();
+  const editor = page.locator('.cm-content');
+  await expect(editor).toContainText('元の本文');
+  await editor.fill('# 日記\n\nこの端末の下書き');
+  await page.evaluate(({ path, remote }) => { window.pureTestDisk.shared[path] = remote; }, { path, remote });
+  await editor.press('Meta+s');
+  await settings(page);
+  const conflict = page.locator('.folder-record summary').filter({ hasText: '競合' });
+  await expect(conflict).toHaveCount(1);
+  await button(page, '閉じる').click();
+  await expect(editor).toContainText('この端末の下書き');
+
+  await reloadArticle(page, !!isMobile);
+  await expect(editor).toContainText('別端末で確定した本文');
+  await expect(editor).not.toContainText('この端末の下書き');
+  await page.reload();
+  await expect(page.locator('.note-title')).toHaveText(['日記']);
+  await button(page, '日記').click();
+  await expect(editor).toContainText('別端末で確定した本文');
+  await settings(page);
+  await conflict.click();
+  await expect(page.locator('.folder-record pre')).toContainText('この端末の下書き');
+  const state = await disk(page);
+  expect(state.shared).toEqual({ [path]: remote });
+  expect(state.remoteOps.filter(op => op === 'write' || op === 'remove')).toEqual([]);
+});
+
+test('手動再読み込みの1秒後に届いた同じ更新日時の本文を8秒以内に自動で反映する', async ({ page, isMobile }) => {
+  await selectFolder(page, !!isMobile, { '日記.md': '# 日記\n\n昨日' });
+  await button(page, '日記').click();
+  const editor = page.locator('.cm-content');
+  await expect(editor).toContainText('昨日');
+  // Isolate the manual request from the scans scheduled on opening the folder.
+  await page.clock.fastForward(11_000);
+  const refresh = page.locator('.folder-refresh');
+  await expect(refresh).toHaveAttribute('aria-busy', 'false');
+  const before = (await disk(page)).remoteOps.length;
+  await reloadArticle(page, !!isMobile);
+  await expect.poll(async () => (await disk(page)).remoteOps.slice(before)).toContain('read');
+  await expect(refresh).toHaveAttribute('aria-busy', 'false');
+  await expect(editor).toContainText('昨日');
+  await page.clock.pauseAt(new Date(await page.evaluate(() => Date.now() + 1000)));
+  await page.evaluate(() => { window.pureTestDisk.shared['日記.md'] = '# 日記\n\n今日'; });
+  await page.clock.runFor(7000);
+  await expect(editor).toContainText('今日');
+  expect((await disk(page)).remoteOps).not.toContain('write');
+});
+
+test('1枚の画像が取得待ちでも他の画像を先に表示し、取得後に元の順序で並べる', async ({ page, isMobile }) => {
+  await selectFolder(page, !!isMobile, {
+    '写真.md': '# 写真\n\n![朝](assets/a.webp)\n\n![昼](assets/b.webp)\n\n![夜](assets/c.webp)',
+    'assets/a.webp': '', 'assets/b.webp': '', 'assets/c.webp': '',
+  });
+  await page.evaluate(() => {
+    const canvas = document.createElement('canvas');
+    canvas.height = 30;
+    window.pureTestDisk.imageData = Object.fromEntries(['a', 'b', 'c'].map((name, index) => {
+      canvas.width = 50 + index;
+      return ['assets/' + name + '.webp', canvas.toDataURL('image/webp').split(',')[1]];
+    }));
+    window.pureTestDisk.stallImage = true;
+  });
+  await button(page, '写真').click();
+  await page.waitForFunction(() => typeof window.finishImage === 'function');
+  const images = page.locator('.cm-embed-image img');
+  await expect(images).toHaveCount(2);
+  await page.evaluate(() => window.finishImage());
+  await expect.poll(() => images.evaluateAll(nodes => nodes.map(node => (node as HTMLImageElement).naturalWidth))).toEqual([50, 51, 52]);
+  await expect(button(page, '画像を再読み込み')).toHaveCount(0);
+});

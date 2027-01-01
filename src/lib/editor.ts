@@ -126,7 +126,9 @@ class ImageWidget extends WidgetType {
     retry.type = 'button';
     retry.className = 'image-retry';
     retry.onmousedown = event => event.preventDefault();
-    open.hidden = true; figure.append(open, retry);
+    const detail = document.createElement('span');
+    detail.className = 'image-detail';
+    open.hidden = true; figure.append(open, retry, detail);
     const observer = new ResizeObserver(() => view.requestMeasure());
     observer.observe(figure);
     let stopped = false, loading = false, failed = false, objectUrl = '', attempts = 0;
@@ -161,13 +163,19 @@ class ImageWidget extends WidgetType {
         objectUrl = url;
         url = undefined;
         retry.hidden = true; open.hidden = false;
+        detail.textContent = '';
         failed = false; attempts = 0;
         view.requestMeasure();
-      } catch {
+      } catch (error) {
         if (stopped) return;
         failed = true;
         retry.hidden = false; retry.disabled = false;
         retry.textContent = '画像を再読み込み';
+        detail.textContent = objectUrl ? '更新待ちのため前の画像を表示しています。'
+          : url ? '取得した画像を開けませんでした。'
+          : String(error).includes('PURE_RECONNECT') ? '画像へのアクセス権を確認してください。'
+          : String(error).includes('PURE_DOWNLOAD') ? '画像のダウンロードを待っています。'
+          : '保存先の assets フォルダで画像を確認してください。';
         if (native && attempts < delays.length) {
           timer = setTimeout(() => {
             if (document.visibilityState === 'visible') void load(true);

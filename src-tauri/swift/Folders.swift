@@ -62,6 +62,29 @@ private func missingItem(_ error: Error) -> Bool {
     return (error as? NSFileProviderError)?.code == .noSuchItem
 }
 
+private func deniedRead(_ error: Error) -> Bool {
+    let ns = error as NSError
+    return (ns.domain == NSPOSIXErrorDomain && (ns.code == EPERM || ns.code == EACCES))
+        || (ns.domain == NSCocoaErrorDomain && ns.code == NSFileReadNoPermissionError)
+}
+
+// Preserve child permission errors for a single retry with the URL issued
+// by Files. A failed check of the selected root is never retried here.
+private func childError(_ code: Int32, fallback: FolderError = .unavailable) -> Error {
+    if code == EPERM || code == EACCES { return NSError(domain: NSPOSIXErrorDomain, code: Int(code)) }
+    return fallback
+}
+
+// The coordinator may spell the system /var alias as /private/var. This is
+// only a spelling check. Accessors still verify the pinned device and inode.
+func sameReadLocation(_ requested: URL, _ supplied: URL) -> Bool {
+    guard requested.isFileURL, supplied.isFileURL, requested.host == supplied.host else { return false }
+    let original = requested.standardizedFileURL.path, actual = supplied.standardizedFileURL.path
+    if original == actual { return true }
+    return (original.hasPrefix("/var/") && "/private" + original == actual)
+        || (actual.hasPrefix("/var/") && "/private" + actual == original)
+}
+
 // A downloaded iCloud item may still be an older copy. Do not confirm
 // or replace it as current until the newer version has arrived.
 private func pendingCloudVersion(_ info: URLResourceValues) -> Bool {
@@ -80,34 +103,40 @@ private func pendingCloudVersion(_ item: URL) -> Bool {
 // A file provider may stop responding when the device goes offline. Cancel
 // only pending read claims, never an accessor that has started or a mutation.
 private func coordinate<T>(_ item: URL, operation: String, timeout: DispatchTimeInterval = .seconds(15),
+                           deadline: DispatchTime = .distantFuture,
                            action: (URL) throws -> T) throws -> T {
     var result: Result<T, Error>?
     var error: NSError?
     let coordinator = NSFileCoordinator()
     let cancel = DispatchWorkItem { [weak coordinator] in coordinator?.cancel() }
-    if ["identity", "list", "read"].contains(operation) {
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: cancel)
+    let reading = ["identity", "list", "read"].contains(operation)
+    if reading {
+        guard deadline > .now() else { throw FolderError.download }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: min(.now() + timeout, deadline), execute: cancel)
     }
     defer { cancel.cancel() }
     func perform(_ url: URL) {
         cancel.cancel()
         result = Result {
             // Do not follow a provider move into another folder or replace a renamed file.
-            guard url.standardizedFileURL.path == item.standardizedFileURL.path else { throw FolderError.conflict }
+            guard reading ? sameReadLocation(item, url) : url.standardizedFileURL.path == item.standardizedFileURL.path else {
+                throw operation == "read" || operation == "list" ? FolderError.download : FolderError.conflict
+            }
             return try access(url) { try action(url) }
         }
     }
     switch operation {
     case "identity":
         coordinator.coordinate(readingItemAt: item, options: [.withoutChanges, .immediatelyAvailableMetadataOnly], error: &error, byAccessor: perform)
-    case "list":
-        // The children of a directory are its contents. Metadata-only
-        // coordination can return an old or empty listing from Files.
-        coordinator.coordinate(readingItemAt: item, options: .withoutChanges, error: &error, byAccessor: perform)
-    case "read":
+    case "list", "read":
+        // Directory contents can have a presenter too. Ask it to flush
+        // changes before listing, just as we do before reading a file.
         coordinator.coordinate(readingItemAt: item, options: [], error: &error, byAccessor: perform)
     default:
-        coordinator.coordinate(writingItemAt: item, options: operation == "remove" ? .forDeleting : [], error: &error, byAccessor: perform)
+        // Checked updates read the current bytes inside the write claim.
+        // .forMerging first asks presenters to save their outstanding edits.
+        let options: NSFileCoordinator.WritingOptions = operation == "write" ? .forMerging : operation == "remove" ? .forDeleting : []
+        coordinator.coordinate(writingItemAt: item, options: options, error: &error, byAccessor: perform)
     }
     if let error {
         if error.domain == NSCocoaErrorDomain && error.code == NSUserCancelledError { throw FolderError.download }
@@ -160,7 +189,7 @@ private final class Directory {
         if next >= 0 { return try Directory(next) }
         guard errno == ENOENT else {
             if errno == ELOOP || errno == ENOTDIR { throw FolderError.invalid }
-            throw locationError(errno)
+            throw childError(errno, fallback: locationError(errno))
         }
         guard try metadata(name) == nil else { throw FolderError.unavailable }
         if !create { return nil }
@@ -171,31 +200,53 @@ private final class Directory {
     func metadata(_ name: String) throws -> stat? {
         var info = stat()
         if fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0 { return info }
-        guard errno == ENOENT else { throw FolderError.unavailable }
+        guard errno == ENOENT else { throw childError(errno) }
         // An iCloud placeholder is not evidence of absence.
         if fstatat(fd, ".\(name).icloud", &info, AT_SYMLINK_NOFOLLOW) == 0 { throw FolderError.download }
-        guard errno == ENOENT else { throw FolderError.unavailable }
+        guard errno == ENOENT else { throw childError(errno) }
         return nil
     }
 
     // A File Provider can fail coordination before invoking the accessor
     // when a note was renamed. Return a miss only if the pinned parent AND
     // its coordinated directory listing agree, including for missing parents.
-    func readIfPresent<T>(_ item: URL, operation: String, action: (URL) throws -> T?) throws -> T? {
+    func readIfPresent<T>(_ item: URL, operation: String, deadline: DispatchTime, action: (URL) throws -> T?) throws -> T? {
+        var missed = false
+        var denial: Error?
         do {
-            if let value = try coordinate(item, operation: operation, action: action) { return value }
+            if let value = try coordinate(item, operation: operation, deadline: deadline, action: action) { return value }
+            missed = true
         } catch where missingItem(error) {
-            // Check the parent after releasing the failed coordination claim.
+            missed = true
+        } catch where deniedRead(error) {
+            // Some providers grant the enumerated child URL but reject URLs
+            // constructed by appending its name to a scoped directory URL.
+            denial = error
+        } catch where isTransient(error) || (error as? FolderError) == .download || (error as? FolderError) == .unavailable {
+            // Reacquire the provider URL once. This error cannot prove absence.
         }
         let name = item.lastPathComponent
-        return try coordinate(item.deletingLastPathComponent(), operation: "list") { parent in
+        let candidate = try coordinate(item.deletingLastPathComponent(), operation: "list", deadline: deadline) { parent -> URL? in
             try checkLocation(parent)
-            let entries = try FileManager.default.contentsOfDirectory(atPath: parent.path)
-            guard !entries.contains(name), !entries.contains(".\(name).icloud"), try metadata(name) == nil
-                else { throw FolderError.download }
+            let entries = try FileManager.default.contentsOfDirectory(at: parent, includingPropertiesForKeys: [])
             let confirmed = try checkLocation(parent)
-            guard confirmed.st_flags & UInt32(SF_DATALESS) == 0 else { throw FolderError.download }
+            if let entry = entries.first(where: { $0.lastPathComponent == name }) {
+                guard sameReadLocation(item, entry) else { throw FolderError.download }
+                return entry
+            }
+            if let denial { throw denial }
+            guard missed, confirmed.st_flags & UInt32(SF_DATALESS) == 0,
+                  !entries.contains(where: { $0.lastPathComponent == ".\(name).icloud" }),
+                  try metadata(name) == nil else { throw FolderError.download }
             return nil
+        }
+        guard let candidate else { return nil }
+        // Keep the URL supplied by Files, including its security scope. Release
+        // the parent claim before coordinating the child to avoid deadlocks.
+        return try access(candidate) {
+            guard let value = try coordinate(candidate, operation: operation, deadline: deadline, action: action)
+                else { throw FolderError.download }
+            return value
         }
     }
 
@@ -206,7 +257,9 @@ private final class Directory {
         // Keep the nonblocking open guard against FIFO substitutions. A
         // provider may need a blocking read to populate the regular file.
         let file = openat(fd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
-        guard file >= 0 else { throw pending || errno == EAGAIN ? FolderError.download : FolderError.unavailable }
+        guard file >= 0 else {
+            throw childError(errno, fallback: pending || errno == EAGAIN ? .download : .unavailable)
+        }
         defer { close(file) }
         var current = stat()
         guard fstat(file, &current) == 0, current.st_mode & S_IFMT == S_IFREG, current.st_nlink == 1,
@@ -214,7 +267,7 @@ private final class Directory {
         // Materializing an evicted item can replace its inode. In that case
         // accept only bytes still linked at the precise coordinated name.
         guard current.st_dev == info.st_dev, pending || current.st_ino == info.st_ino
-            else { throw FolderError.conflict }
+            else { throw FolderError.download }
         let bytes = try FileHandle(fileDescriptor: file, closeOnDealloc: false).readToEnd() ?? Data()
         var end = stat()
         guard fstat(file, &end) == 0, end.st_flags & UInt32(SF_DATALESS) == 0,
@@ -222,7 +275,7 @@ private final class Directory {
         guard let linked = try metadata(name), linked.st_ino == end.st_ino, linked.st_dev == end.st_dev,
               linked.st_nlink == 1, linked.st_mode & S_IFMT == S_IFREG, linked.st_size == end.st_size,
               linked.st_mtimespec.tv_sec == end.st_mtimespec.tv_sec,
-              linked.st_mtimespec.tv_nsec == end.st_mtimespec.tv_nsec else { throw FolderError.conflict }
+              linked.st_mtimespec.tv_nsec == end.st_mtimespec.tv_nsec else { throw FolderError.download }
         if current.st_flags & UInt32(SF_DATALESS) == 0 {
             guard bytes.count == current.st_size,
                   end.st_mtimespec.tv_sec == current.st_mtimespec.tv_sec,
@@ -327,11 +380,14 @@ private struct Listing {
         for folder in folders {
             if allowPartial && .now() >= deadline { partial = true; break }
             do {
-                try walk(folder, prefix: prefix + [folder.lastPathComponent]) { childURL in
-                    try dir.checkLocation(childURL.deletingLastPathComponent())
-                    guard let child = try dir.child(childURL.lastPathComponent, create: false)
-                        else { throw FolderError.download }
-                    return child
+                // Start the enumerated child's scope before requesting its claim.
+                try access(folder) {
+                    try walk(folder, prefix: prefix + [folder.lastPathComponent]) { childURL in
+                        try dir.checkLocation(childURL.deletingLastPathComponent())
+                        guard let child = try dir.child(childURL.lastPathComponent, create: false)
+                            else { throw FolderError.download }
+                        return child
+                    }
                 }
             } catch {
                 guard allowPartial else { throw error }
@@ -398,6 +454,8 @@ private func perform(_ request: [String: Any]) throws -> Any {
 
     var parent = directory
     var base = folder
+    // Share the read budget across path components and any provider retry.
+    let deadline = DispatchTime.now() + .seconds(20)
     #if os(iOS)
     var scopes: [URL] = []
     defer { for url in scopes.reversed() { url.stopAccessingSecurityScopedResource() } }
@@ -416,10 +474,10 @@ private func perform(_ request: [String: Any]) throws -> Any {
             return child
         }
         let child = try operation == "read"
-            ? parent.readIfPresent(childURL, operation: "list", action: openChild)
-            : coordinate(childURL, operation: create ? "write" : "list", action: openChild)
+            ? parent.readIfPresent(childURL, operation: "list", deadline: deadline, action: openChild)
+            : coordinate(childURL, operation: create ? "create" : "list", action: openChild)
         guard let child else {
-            if operation == "read" { return NSNull() }
+            if operation == "read" { try directory.checkLocation(folder); return NSNull() }
             throw FolderError.conflict
         }
         parent = child
@@ -433,16 +491,25 @@ private func perform(_ request: [String: Any]) throws -> Any {
         try FileManager.default.startDownloadingUbiquitousItem(at: item)
         if operation != "read" { throw FolderError.download }
     }
-    if operation == "read" {
-        let bytes: Data? = try parent.readIfPresent(item, operation: operation) { url in
+    // A deletion claim alone does not ask presenters to save pending edits.
+    // Check once before deletion and again under the exclusive claim below.
+    if operation == "read" || operation == "remove" {
+        let current: Data? = try parent.readIfPresent(item, operation: "read", deadline: deadline) { url in
             try parent.checkLocation(url.deletingLastPathComponent())
             if pending && pendingCloudVersion(url) { throw FolderError.download }
-            return try parent.read(url.lastPathComponent)
+            let result = try parent.read(url.lastPathComponent)
+            try parent.checkLocation(url.deletingLastPathComponent())
+            return result
         }
-        guard let bytes else { return NSNull() }
-        return bytes.base64EncodedString()
+        try directory.checkLocation(folder)
+        if operation == "read" {
+            guard let current else { return NSNull() }
+            return current.base64EncodedString()
+        }
+        guard let current, digest(current) == expected else { throw FolderError.conflict }
     }
-    return try coordinate(item, operation: operation) { url -> Any in
+    return try coordinate(item, operation: create ? "create" : operation) { url -> Any in
+        try directory.checkLocation(folder)
         try parent.checkLocation(url.deletingLastPathComponent())
         let name = url.lastPathComponent
         switch operation {
@@ -475,8 +542,8 @@ public func pureFolder(_ request: UnsafePointer<CChar>) -> UnsafeMutablePointer<
             envelope = ["error": FolderError.download.rawValue]
         } catch {
             let ns = error as NSError
-            let denied = (error as? NSFileProviderError)?.code == .notAuthenticated
-                || ns.domain == NSCocoaErrorDomain && [NSFileReadNoPermissionError, NSFileWriteNoPermissionError].contains(ns.code)
+            let denied = deniedRead(error) || (error as? NSFileProviderError)?.code == .notAuthenticated
+                || ns.domain == NSCocoaErrorDomain && ns.code == NSFileWriteNoPermissionError
             envelope = ["error": (denied ? FolderError.reconnect : FolderError.unavailable).rawValue]
         }
         guard let data = try? JSONSerialization.data(withJSONObject: envelope) else { return nil }

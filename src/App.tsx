@@ -10,7 +10,7 @@ import { workspaceChannel, workspaceLock } from './lib/workspace';
 import { scrollIndicator } from './lib/scrollbar';
 import { titlePreview } from './lib/title-preview';
 import { NavigationHistory, type Visit } from './lib/navigation';
-import { filenameTitle } from './lib/note-filenames';
+import { filenameTitle, isConflictCopy } from './lib/note-filenames';
 import { articleOutline, type OutlineHeading } from './lib/outline';
 import { TouchSwipe, rowActionWidth, rowSwipeOffset, touchHistoryProgress } from './lib/touch-gestures';
 import { HistorySwipe, outlineScrollsArticle, wheelDistance } from './lib/gestures';
@@ -161,6 +161,15 @@ function Workspace(props: { initialArticle?: string; startup?: Startup }) {
   let searchInput: HTMLInputElement | undefined;
   let editor: ReturnType<typeof createEditor> | undefined;
   let storage!: StorageManager;
+  const articleWarning = createMemo(() => {
+    if (!folderStatus() || !(storage instanceof FolderStorage)) return '';
+    switch (storage.articleState(activePath())) {
+      case 'cached': return '共有先を確認できないため、端末に残っている記事を表示しています。変更は端末に保護します。';
+      case 'pending': return '端末の下書きを表示しています。設定の「保存先」から反映を再試行できます。';
+      case 'conflict': return '端末の下書きを表示しています。再読み込みで共有先の変更を確認できます。';
+      default: return '';
+    }
+  });
   let unlistenStorage: (() => void) | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let toastTimer: ReturnType<typeof setTimeout> | undefined;
@@ -317,7 +326,8 @@ function Workspace(props: { initialArticle?: string; startup?: Startup }) {
     catch (error) { setArticleMenuError(error instanceof Error ? error.message : String(error)); }
     finally { setBusy(false); }
   }
-  async function reloadActiveArticle() {
+  let articleChecks: ReturnType<typeof setTimeout>[] = [];
+  async function reloadActiveArticle(mode: 'automatic' | 'manual' | 'followup' = 'automatic') {
     if (!editor || dirty || editor.view.composing || !activePath()) return;
     const current = editor;
     const manager = storage;
@@ -326,7 +336,9 @@ function Workspace(props: { initialArticle?: string; startup?: Startup }) {
     const unchanged = () => !disposed && manager === storage && current === editor && activePath() === previousPath
       && !dirty && !current.view.composing && current.view.state.doc === doc;
     const path = manager.resolvePath(previousPath);
-    const content = manager instanceof FolderStorage ? await manager.readNote(path, unchanged) : await manager.readNote(path);
+    const folder = manager instanceof FolderStorage && !isPaperPath(path) ? manager : undefined;
+    const before = folder?.articleState(path);
+    const content = folder ? await folder.readNote(path, unchanged, mode !== 'automatic') : await manager.readNote(path);
     if (!unchanged()) return;
     const resolved = manager.resolvePath(path);
     if (resolved !== previousPath) {
@@ -334,7 +346,8 @@ function Workspace(props: { initialArticle?: string; startup?: Startup }) {
       updateTitle(content ?? current.view.state.doc.toString());
     }
     if (content === null) { await goHome(); return; }
-    if (doc.toString() !== content && toMarkdown(doc.toString()) !== toMarkdown(content)) {
+    const changed = doc.toString() !== content && toMarkdown(doc.toString()) !== toMarkdown(content);
+    if (changed) {
       const { anchor, head } = current.view.state.selection.main;
       refreshing = true;
       try {
@@ -347,7 +360,25 @@ function Workspace(props: { initialArticle?: string; startup?: Startup }) {
         updateTitle(content);
       } finally { refreshing = false; }
     }
-    if (manager instanceof FolderStorage) await reloadNotes(false);
+    if (folder) {
+      const warning = articleWarning();
+      if (mode === 'manual' || (mode === 'followup' && changed) || (warning && before !== folder.articleState(resolved))) {
+        const retained = (before === 'pending' || before === 'conflict') && folder.status.records.some(r => r.path === path && r.archived);
+        report(warning || (retained ? '共有先の記事を表示しました。端末の下書きは設定の「保存先」から復元できます。'
+          : changed ? '共有先の記事を読み込みました。' : '共有先から取得した本文に変更はありません。'));
+      }
+      if (mode === 'manual') {
+        // Files sometimes delivers a cached revision first. Follow up only
+        // while this exact editor and document are still untouched.
+        articleChecks.forEach(clearTimeout);
+        articleChecks = changed ? [] : [2500, 8000].map(delay => setTimeout(() => {
+          if (!unchanged() || busy() || home() || document.visibilityState !== 'visible') return;
+          folder.refreshImages(new Set());
+          void reloadActiveArticle('followup').catch(() => { /* The draft is still intact. */ });
+        }, delay));
+      }
+      await reloadNotes(false);
+    }
   }
   async function flush() {
     clearTimeout(timer);
@@ -461,6 +492,7 @@ function Workspace(props: { initialArticle?: string; startup?: Startup }) {
       else clearJournal(journalKey(path));
       if (settings()) setSettings({ ...settings()!, lastFile: path });
       closePalette();
+      if (articleWarning()) report(articleWarning());
       if (!mobile) editor.view.focus();
       if (restore) {
         editor.view.dispatch({ selection: { anchor: Math.min(restore.anchor ?? 0, editor.view.state.doc.length), head: Math.min(restore.head ?? restore.anchor ?? 0, editor.view.state.doc.length) } });
@@ -640,7 +672,9 @@ function Workspace(props: { initialArticle?: string; startup?: Startup }) {
     if (!palette() || screen() !== 'notes') return [];
     publishStatus();
     const value = query().trim();
-    const result: PaletteAction[] = filtered().map(note => ({ id: note.path, label: note.title, detail: note.tags.join('  ') || note.excerpt || 'まだ、まっさらなノート', kind: 'note', run: () => openNote(note.path) }));
+    const result: PaletteAction[] = filtered().map(note => ({ id: note.path, label: note.title,
+      detail: isConflictCopy(note.path) ? '競合コピー' : note.tags.join('  ') || note.excerpt || 'まだ、まっさらなノート',
+      kind: 'note', run: () => openNote(note.path) }));
     const title = value && !value.startsWith('#') ? value : '';
     let path: string | undefined;
     try { if (title) path = pagePath(title); } catch { /* 作成できない名前でも検索結果を残す。 */ }
@@ -737,7 +771,7 @@ function Workspace(props: { initialArticle?: string; startup?: Startup }) {
     if (storage !== manager) return;
     await manager.refresh(true);
     if (retry) await manager.retry();
-    await reloadNotes(false); await reloadActiveArticle();
+    await reloadNotes(false); await reloadActiveArticle('manual');
     updateMetadata(manager, true); scheduleRescan(manager);
   }
   async function recoverFolderItem(id: string) {
@@ -804,8 +838,7 @@ function Workspace(props: { initialArticle?: string; startup?: Startup }) {
             // folder is offline. Don't block this command on a full listing.
             manager.refreshImages();
             if (isPaperPath(activePath())) await paperNotebook?.refresh();
-            await reloadActiveArticle();
-            if (manager instanceof FolderStorage && manager.status.detail) report(manager.status.detail);
+            await reloadActiveArticle('manual');
             continue;
           }
           const verify = request !== 'scan';
@@ -1113,6 +1146,7 @@ function Workspace(props: { initialArticle?: string; startup?: Startup }) {
     }, 30_000);
     onCleanup(() => {
       rescans.forEach(clearTimeout);
+      articleChecks.forEach(clearTimeout);
       disposed = true; clearTimeout(hintTimer); clearTimeout(clickTimer); clearTimeout(timer); clearTimeout(toastTimer); clearInterval(retry);
       clearTimeout(sharedTimer); workspace?.close();
       paper.removeEventListener('touchstart', touchstart, true); paper.removeEventListener('touchmove', touchmove, true); paper.removeEventListener('touchend', touchend, true); paper.removeEventListener('touchcancel', cancelTouch, true); paper.removeEventListener('click', click, true);
@@ -1146,6 +1180,7 @@ function Workspace(props: { initialArticle?: string; startup?: Startup }) {
           <div class="note-card-content">
             <button class="note-title" data-preview-path={note.path} type="button" disabled={!ready() || busy()} onClick={event => activateNote(event, note.path)} onDblClick={() => { if (!mobile) { clearTimeout(clickTimer); void openArticleWindow(note.path); } }}><Typeset text={note.title} /></button>
             <div class="note-tags">
+              <Show when={isConflictCopy(note.path)}><span title={note.path}>競合コピー</span></Show>
               <Show when={note.publication?.visibility === 'public'}><PublicationIcon label="公開" status={publishStatus()} /></Show>
               <Show when={note.publication?.visibility === 'private' && publishStatus() !== '公開先は最新です'}><PublicationIcon pending label="取り下げ設定あり" status={publishStatus()} /></Show>
               <For each={note.tags.slice(0, 3)}>{tag => <button type="button" onClick={() => void followReference({ kind: 'tag', value: tag, from: 0, to: 0 })}>{tag}</button>}</For>
@@ -1201,6 +1236,7 @@ function Workspace(props: { initialArticle?: string; startup?: Startup }) {
             <section class="article-actions" aria-label="この記事の操作">
               <div class="article-visibility"><span>公開範囲</span><div class="visibility-control"><span class="visibility-value">{articleIsPublic() ? '公開' : '非公開'}</span><button class="publication-switch" type="button" role="switch" aria-label="この記事を公開" aria-checked={articleIsPublic()} disabled={busy()} onClick={() => void toggleArticlePublication()}><span /></button></div></div>
               <p class="article-publish-status">{currentArticle()?.publication ? publishStatus() : '公開すると、本文と参照画像が GitHub リポジトリに公開されます。'}</p>
+              <Show when={articleWarning()}><p class="settings-error" role="status">{articleWarning()}</p></Show>
               <div class="article-menu-buttons">
                 <Show when={mobile && settings()?.external}><button type="button" class="article-reload" disabled={busy()} onClick={() => { closePalette(); reloadScreen(); }}>この記事を再読み込み</button></Show>
                 <button class="article-delete" type="button" disabled={busy()} onClick={() => { setArticleMenuError(''); void deleteArticle(activePath()); }}>この記事を削除</button></div>

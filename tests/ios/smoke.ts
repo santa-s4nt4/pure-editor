@@ -43,6 +43,19 @@ async function test() {
   await click('.palette-trigger');
   await click('.article-reload');
   await until('manual refresh', () => body()?.includes('明日'));
+  // Files may return the previous revision once before making the images
+  // and the changed body available. No new resume event or picker is needed.
+  const reads = disk.remoteOps.length;
+  await click('.palette-trigger');
+  await click('.article-reload');
+  await until('previous revision', () => disk.remoteOps.slice(reads).includes('read') &&
+    element('.folder-refresh')?.getAttribute('aria-busy') === 'false');
+  const photos = Array.from({ length: 5 }, (_, i) => 'assets/photo' + i + '.webp');
+  photos.forEach((name, i) => { disk.imageData![name] = i % 2 ? second : first; });
+  disk.shared[article] = '# 日記\n\n追記\n\n' + photos.map(name => '![](' + name + ')').join('\n\n');
+  await until('delayed revision and five images', () => body()?.includes('追記') &&
+    Array.from(document.querySelectorAll<HTMLImageElement>('.cm-embed-image img'), img => img.naturalWidth)
+      .join(',') === '52,81,52,81,52');
   await click('.palette-trigger');
   await click('.palette-home');
   await until('home', () => element('.note-title'));

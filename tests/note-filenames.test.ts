@@ -1,6 +1,13 @@
 import { expect, it } from 'vitest';
-import { filenameTitle, namedNotePath, noteId, renameNoteLinks } from '../src/lib/note-filenames';
+import { filenameTitle, isConflictCopy, namedNotePath, noteId, renameNoteLinks } from '../src/lib/note-filenames';
 const id = '1234567890abcdef1234567890abcdef';
+it('pure と Dropbox の競合コピーを通常の記事と区別する', () => {
+  expect(isConflictCopy('日記 (conflict 1700000000000-a1b2c3).md')).toBe(true);
+  expect(isConflictCopy('日記 (Mac の競合コピー 2026-12-01).md')).toBe(true);
+  expect(isConflictCopy("日記 (Mac's conflicted copy 2026-12-01).md")).toBe(true);
+  expect(isConflictCopy('競合コピーの調査.md')).toBe(false);
+  expect(isConflictCopy(namedNotePath('日記', id))).toBe(false);
+});
 it('タイトルと固定IDで安全なファイル名を生成し、長い日本語をバイト数で制限する', () => {
   expect(namedNotePath('朝 / 夜: 記録?', id, 'folder/old.md')).toBe(`folder/朝 夜 記録--${id}.md`);
   expect(namedNotePath('...', id)).toBe(`無題--${id}.md`);

@@ -130,6 +130,64 @@ describe('外部フォルダと端末内の保護領域', () => {
     expect(reopened.status.conflicts).toBe(0);
   });
 
+  it('手動確認で競合した下書きを保護して共有版に切り替え、その後の編集と復元を分離する', async () => {
+    const shared = new Memory({ [article]: '# 友達\n昨日' });
+    const device = new Memory(), manager = build(shared, device);
+    await manager.readNote(article);
+    shared.files.set(article, encode('# 友達\n今日'));
+    await manager.saveNamedNote(article, '# 別名\n自分の編集');
+    expect(await manager.readNote(article)).toContain('自分の編集');
+    expect(await manager.readNote(article, () => false, true)).toContain('自分の編集');
+    expect(manager.articleState(article)).toBe('conflict');
+    shared.online = false;
+    await expect(manager.readNote(article, undefined, true)).rejects.toThrow('下書き');
+    shared.online = true;
+    expect(await manager.readNote(article, undefined, true)).toBe('# 友達\n今日');
+    expect(manager.articleState(article)).toBe('shared');
+    const reopened = build(shared, device);
+    await reopened.initialize();
+    const current = await reopened.readNote(article);
+    expect(current).toBe('# 友達\n今日');
+    await reopened.saveNamedNote(article, '# 友達\n追記', current!);
+    await reopened.retry();
+    expect([...shared.files.keys()]).toEqual([article]);
+    expect(shared.text(article)).toBe('# 友達\n追記');
+    expect(decode(await reopened.recoveryBytes(reopened.status.records[0].id))).toContain('自分の編集');
+  });
+
+  it('取得に失敗した古い端末コピーの編集は自動で送らず、再試行時にも変更を上書きしない', async () => {
+    const shared = new Memory({ 'a.md': 'base' });
+    const device = new Memory(), manager = build(shared, device);
+    await manager.readNote('a.md');
+    shared.online = false;
+    expect(await manager.readNote('a.md')).toBe('base');
+    expect(manager.articleState('a.md')).toBe('cached');
+    shared.online = true;
+    await manager.saveNote('a.md', 'mine', 'base');
+    expect(manager.articleState('a.md')).toBe('pending');
+    expect(await manager.readNote('a.md', undefined, true)).toBe('mine');
+    const reopened = build(shared, device);
+    await reopened.initialize();
+    await reopened.saveNote('a.md', 'mine again', 'mine');
+    expect(shared.writeChecked).not.toHaveBeenCalled();
+    shared.files.set('a.md', encode('other'));
+    await manager.retry();
+    expect(manager.articleState('a.md')).toBe('conflict');
+    expect(shared.text('a.md')).toBe('other');
+  });
+
+  it('同じファイル名が NFC と NFD で交互に届いても一覧が増えず、実在する別ファイルは残す', async () => {
+    const path = 'りんご.md', variant = path.normalize('NFD');
+    const shared = new Memory({ [path]: 'one' });
+    const manager = build(shared);
+    await manager.initialize(true);
+    shared.list.mockResolvedValueOnce([{ path: variant, updatedAt: 7, stamp: 'nfd' }]);
+    expect((await manager.listNotes()).map(note => note.path)).toEqual([path]);
+    shared.files.set(variant, encode('two'));
+    expect(await manager.listNotes()).toHaveLength(2);
+    expect(shared.remove).not.toHaveBeenCalled();
+  });
+
   it('調整中に内容が変わった場合も上書きしない', async () => {
     const shared = new Memory({ 'a.md': 'base' });
     const manager = build(shared);
@@ -202,6 +260,8 @@ describe('外部フォルダと端末内の保護領域', () => {
     await manager.saveNamedNote(article, '# 新しい友達', '# 友達');
     expect(shared.files.has(article)).toBe(true);
     expect(manager.status.pending).toBe(1);
+    const pending = await manager.listNotes();
+    expect(pending.filter(note => noteId(note.path) === noteId(article))).toMatchObject([{ path: article, title: '新しい友達' }]);
     await manager.retry();
     const next = manager.resolvePath(article);
     expect(noteId(next)).toBe(noteId(article));
@@ -209,6 +269,107 @@ describe('外部フォルダと端末内の保護領域', () => {
     expect(shared.text('sub/other.md')).toContain(encodeURIComponent(next) + '#sec');
     expect(publicationDocument(shared.text(next)).publication).toEqual(publication);
     expect(manager.status.pending).toBe(0);
+  });
+
+  it('改名時に他の記事を取得できなければ、変更先やリンクを書き込む前に保留する', async () => {
+    const link = '[旧](' + article + ')';
+    const shared = new Memory({ [article]: '# 友達', 'link.md': link, 'offline.md': '# 取得待ち' });
+    const manager = build(shared);
+    await manager.readNote(article);
+    shared.read.mockImplementation(async path => {
+      if (path === 'offline.md') throw new Error('offline');
+      return shared.files.get(path) ?? null;
+    });
+    await manager.saveNamedNote(article, '# 次の題', '# 友達');
+    expect(manager.status.pending).toBe(1);
+    expect(shared.writeChecked).not.toHaveBeenCalled();
+    expect(shared.removeChecked).not.toHaveBeenCalled();
+    expect(shared.text('link.md')).toBe(link);
+    expect((await manager.listNotes()).filter(n => n.title === '次の題')).toHaveLength(1);
+    shared.read.mockImplementation(async path => shared.files.get(path) ?? null);
+    await manager.retry();
+    expect(shared.files.has(article)).toBe(false);
+    expect(shared.text(manager.resolvePath(article))).toBe('# 次の題');
+    expect(shared.text('link.md')).toContain(encodeURIComponent(manager.resolvePath(article)));
+  });
+
+  it('旧名の削除に失敗して再起動した後も、保留中の本文を追記して同じ ID の改名を完了する', async () => {
+    const shared = new Memory({ [article]: '# 友達' }), device = new Memory();
+    const manager = build(shared, device);
+    await manager.readNote(article);
+    shared.removeChecked.mockRejectedValueOnce(new Error('offline'));
+    const edited = '# 友人\n\n[自分](' + article + ')';
+    await manager.saveNamedNote(article, edited, '# 友達');
+    const target = article.replace('友達', '友人');
+    const firstWrite = shared.files.get(target)!;
+    expect(shared.text(target)).toContain(encodeURIComponent(target));
+    const reopened = build(shared, device);
+    await reopened.initialize(true);
+    shared.read.mockClear();
+    expect(await reopened.listNotes(false)).toMatchObject([{ path: article, title: '友人' }]);
+    expect(shared.read).not.toHaveBeenCalled();
+    const next = await reopened.saveNamedNote(article, edited + '\n追記', edited);
+    expect(next).toBe(target);
+    expect(shared.writeChecked).toHaveBeenLastCalledWith(target, expect.any(Uint8Array), await sha256(firstWrite));
+    expect(shared.text(target)).toContain('追記');
+    expect(shared.files.has(article)).toBe(false);
+    expect(reopened.status.records).toEqual([]);
+    expect(await reopened.listNotes()).toMatchObject([{ path: target, title: '友人' }]);
+  });
+
+  it('同じ ID と内容の改名先が最初からある場合も自分で作成したものと見なさない', async () => {
+    const target = article.replace('友達', '友人');
+    const shared = new Memory({ [article]: '# 友達', [target]: '# 友人' });
+    const manager = build(shared);
+    await manager.readNote(article);
+    await manager.saveNamedNote(article, '# 友人', '# 友達');
+    expect(manager.status.conflicts).toBe(1);
+    expect(shared.writeChecked).not.toHaveBeenCalled();
+    expect(shared.removeChecked).not.toHaveBeenCalled();
+    expect(await manager.listNotes()).toHaveLength(2);
+  });
+
+  it('リンクの確認中に元の記事が変更された場合は、新しいファイルを作らず競合を保護する', async () => {
+    const shared = new Memory({ [article]: '# 友達', 'other.md': '# 別件' });
+    const manager = build(shared);
+    await manager.readNote(article);
+    shared.read.mockImplementation(async path => {
+      if (path === 'other.md') shared.files.set(article, encode('# 友達\n別端末の変更'));
+      return shared.files.get(path) ?? null;
+    });
+    await manager.saveNamedNote(article, '# 友人', '# 友達');
+    expect(manager.status.conflicts).toBe(1);
+    expect(shared.writeChecked).not.toHaveBeenCalled();
+    expect(shared.removeChecked).not.toHaveBeenCalled();
+    expect(shared.text(article)).toContain('別端末の変更');
+  });
+
+  it('中断後に他端末が改名先を変更したら両方を残し、未反映の編集を競合として保持する', async () => {
+    const target = article.replace('友達', '友人');
+    const shared = new Memory({ [article]: '# 友達' });
+    const manager = build(shared);
+    await manager.readNote(article);
+    shared.removeChecked.mockRejectedValueOnce(new Error('offline'));
+    await manager.saveNamedNote(article, '# 友人', '# 友達');
+    await shared.write(target, encode('# 友人\n\n別端末'));
+    await manager.retry();
+    expect(manager.status.conflicts).toBe(1);
+    expect(decode(await manager.recoveryBytes(manager.status.records[0].id))).toBe('# 友人');
+    expect(shared.text(article)).toBe('# 友達');
+    expect(shared.text(target)).toContain('別端末');
+    expect(await manager.listNotes()).toHaveLength(2);
+  });
+
+  it('中断後にもう一度改題しても新たなコピーを作らない', async () => {
+    const shared = new Memory({ [article]: '# 友達' });
+    const manager = build(shared);
+    await manager.readNote(article);
+    shared.removeChecked.mockRejectedValueOnce(new Error('offline'));
+    await manager.saveNamedNote(article, '# 友人', '# 友達');
+    await manager.saveNamedNote(article, '# 新題', '# 友人');
+    expect(manager.status.conflicts).toBe(1);
+    expect(decode(await manager.recoveryBytes(manager.status.records[0].id))).toBe('# 新題');
+    expect([...shared.files.keys()]).toEqual([article, article.replace('友達', '友人')]);
   });
 
   it('既存の独自ファイル名、表、タグ、Markdown の相対参照を保存時も保持する', async () => {
@@ -310,6 +471,28 @@ describe('ファイルプロバイダの遅延と再取得', () => {
     const cached = await manager.imageUrl('assets/写真.webp');
     expect(shared.read.mock.calls).toEqual([['assets/写真.webp'], ['記事.md']]);
     for (const url of [...urls, cached]) URL.revokeObjectURL(url);
+  });
+
+  it('フォルダの一覧が応答待ちでも、端末キャッシュが書けなくても取得済み画像を表示できる', async () => {
+    const shared = new Memory({ 'assets/p.webp': 'image' });
+    const device = new Memory(), manager = build(shared, device);
+    await manager.initialize(true);
+    let resume!: () => void;
+    shared.list.mockImplementationOnce(() => new Promise(resolve => { resume = () => resolve([]); }));
+    const scan = manager.refresh();
+    await vi.waitFor(() => expect(resume).toBeDefined());
+    device.write.mockRejectedValueOnce(new Error('disk full'));
+    try {
+      const url = await manager.imageUrl('assets/p.webp');
+      expect(url).toMatch(/^blob:/);
+      URL.revokeObjectURL(url);
+    } finally { resume(); await scan; }
+    await manager.reloadSharedState();
+    const url = await manager.imageUrl('assets/p.webp', true);
+    expect(url).toMatch(/^blob:/);
+    URL.revokeObjectURL(url);
+    await manager.reloadSharedState();
+    expect(shared.write).not.toHaveBeenCalled();
   });
 
   it('ダウンロード待ちの画像は失敗を記憶せず、再接続なしで再試行する', async () => {

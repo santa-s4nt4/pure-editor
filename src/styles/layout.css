@@ -99,6 +99,7 @@ button:disabled { cursor: wait; opacity: 0.5; }
   & button { display: block; margin-inline: auto; padding: 0; max-inline-size: 100%; cursor: zoom-in; }
   & .image-retry { padding: .55rem .9rem; border-radius: .5rem; background: var(--surface-hover); cursor: pointer; font-size: .875rem; }
   & .image-retry:disabled { cursor: progress; }
+  & .image-detail:not(:empty) { display: block; margin-block-start: .4rem; text-align: center; font-size: .8rem; }
   & img { display: block; max-inline-size: 100%; block-size: auto; }
 }
 .image-viewer {

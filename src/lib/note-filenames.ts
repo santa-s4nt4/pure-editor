@@ -2,6 +2,10 @@ import { parser } from '@lezer/markdown';
 
 const suffix = /--([a-f0-9]{32})\.md$/;
 export const noteId = (path: string) => suffix.exec(path)?.[1];
+// Identify generated conflict suffixes without changing the H1 or merging
+// independent notes that happen to share a title.
+export const isConflictCopy = (path: string) =>
+  /[(（](?:conflict \d{13}-[\da-f]{6}|[^/()（）]*(?:conflicted copy|競合コピー)[^/()（）]*)[)）]\.md$/i.test(path);
 export function namedNotePath(title: string, id: string, previous = '') {
   // Stay comfortably below the filesystem's UTF-8 byte limit, including the ID.
   let stem = title.normalize('NFC').replace(/[<>:"/\\|?*\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().replace(/^[. ]+|[. ]+$/g, '') || '無題';

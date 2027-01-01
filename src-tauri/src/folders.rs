@@ -177,6 +177,33 @@ mod tests {
     }
 
     #[test]
+    fn coordination_flushes_pending_changes_and_retries_a_listed_image() {
+        use std::process::Command;
+
+        let f = Fixture::new();
+        let runner = f.0.join("presenter-tests");
+        let build = Command::new("xcrun")
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .args([
+                "swiftc",
+                "-swift-version",
+                "5",
+                "swift/Folders.swift",
+                "swift/tests/main.swift",
+                "-o",
+            ])
+            .arg(&runner)
+            .status()
+            .unwrap();
+        assert!(build.success());
+        assert!(Command::new(runner)
+            .arg(f.root())
+            .status()
+            .unwrap()
+            .success());
+    }
+
+    #[test]
     fn open_only_reads_metadata_and_does_not_initialize_a_folder() {
         let f = Fixture::new();
         assert_eq!(f.io("list", "", "", "").unwrap(), json!([]));
