@@ -49,11 +49,20 @@ describe('GitHub 記事公開', () => {
     expect(remote.index.articles).toHaveLength(0);
     expect(await storage.readNote(path)).toBe('# Old');
   });
-  it('古い保存形式の記事でも、公開 Markdown では日付を前のリストに混ぜない', async () => {
-    const { storage, remote, path, visibility } = await setup();
-    await storage.backend.write(path, encode('# 公開する記事\n\n- parent\n  - child\n2025.1\n- next'));
+  it('公開・再編集・再同期でリスト直後の日付と意図した空行をそのまま残す', async () => {
+    const { storage, remote, publisher, path, visibility } = await setup();
+    const original = '# About\n\n- parent\n  - child\n2025.1\n- next\n\n2024.1\n\n\n本文\n';
+    await storage.backend.write(path, encode(original));
     await storage.refresh(); await visibility('public');
-    expect(decode(remote.files.get(remote.index.articles[0].markdownPath)!)).toContain('  - child\n\n2025.1');
+    const body = () => decode(remote.files.get(remote.index.articles[0].markdownPath)!);
+    expect(body()).toBe(original);
+    const compact = original.replace('next\n\n', 'next\n');
+    await storage.saveNote(path, compact, original);
+    await publisher.sync(storage);
+    expect(body()).toBe(compact);
+    expect(await storage.readNote(path)).toBe(compact);
+    await publisher.sync(storage);
+    expect(remote.commits).toHaveLength(2);
   });
   it('初期状態は何も送らず、選択した記事と実際に参照する画像だけを同じコミットへ保存する', async () => {
     const { storage, remote, publisher, path, visibility } = await setup();

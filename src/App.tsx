@@ -230,11 +230,6 @@ function Workspace(props: { initialArticle?: string; startup?: Startup }) {
     if (!disposed && request === notesReload && current === storage) setNotes(previous =>
       previous.length === next.length && previous.every((note, i) => note === next[i]) ? previous : next);
   }
-  async function migrateLocalNotes(manager: StorageManager, restoreAll = false) {
-    const renamed = await manager.migrateNoteNames();
-    await manager.migrateMarkdownLayout();
-    if (renamed || restoreAll) await restoreRenamedDrafts(manager);
-  }
   async function restoreRenamedDrafts(manager: StorageManager) {
     if (manager !== storage || disposed) return;
     for (const [from, to] of Object.entries(manager.renamedPaths)) {
@@ -713,7 +708,7 @@ function Workspace(props: { initialArticle?: string; startup?: Startup }) {
         if (plan) await executeFolderCopy(plan);
         if (!previous.external && !next.external) await relocateImages(previous, next);
         const manager = await makeStorage(next, true);
-        if (!native) { await manager.migrateNoteNames(); await manager.migrateMarkdownLayout(); }
+        if (!native) await manager.migrateNoteNames();
         const notebook = await createPaperNotebook(manager);
         const initial = await manager.listNotes(false);
         next = await persistSettings(next, previous);
@@ -897,8 +892,8 @@ function Workspace(props: { initialArticle?: string; startup?: Startup }) {
           catch (error) { report(String(error)); setPaperClient(client); }
         }
         paperNotebook = await createPaperNotebook(manager);
-        if (!native) await migrateLocalNotes(manager, true);
-        else if (!currentSettings.external) await restoreRenamedDrafts(manager);
+        if (!native) await manager.migrateNoteNames();
+        if (!currentSettings.external) await restoreRenamedDrafts(manager);
         await reloadNotes(false);
         if (!currentSettings.external) await welcomeIfEmpty(manager);
         try { setGithubToken(await loadGithubToken()); connectPublisher(); } catch (error) { setPublishStatus(String(error)); }

@@ -8,7 +8,6 @@ import { isPaperPath, type PaperNotebook } from './paper-notebook';
 import { diskImagePaths } from './image-paths';
 import { publicationDocument, withPublication, type Publication } from './publication';
 import { workspaceLock } from './workspace';
-import { normalizeMarkdownLayout } from './markdown-layout';
 
 export interface Settings {
   folder: string;
@@ -386,7 +385,6 @@ export class StorageManager {
   private noteCache = new Map<string, { hash: string; note: Note; links: { label: string; path: string }[]; listed?: Note }>();
   private diskVersions = new Map<string, { stamp: string; hash: string }>();
   private metadataVersion?: string;
-  private layoutHashes = new Map<string, string>();
   constructor(readonly backend: LocalBackend) {}
   get hasHistory() { return this.indexed || this.legacyIndex || Object.keys(this.manifest.files).length > 0; }
   onChange(listener: (event: StorageEvent) => void) { this.listeners.add(listener); return () => this.listeners.delete(listener); }
@@ -455,7 +453,6 @@ export class StorageManager {
     });
     const note = { publication: document.publication, path, title: noteTitle(text, filenameTitle(path)), tags: extractTags(text), excerpt: text.replace(/^#+\s+/gm, '').replace(/\n/g, ' ').slice(0, 100), updatedAt: entry.updatedAt };
     this.noteCache.set(path, { hash: entry.sha256, note, links });
-    if (normalizeMarkdownLayout(document.body) === document.body) this.layoutHashes.set(path, entry.sha256);
   }
   private async scanFiles() {
     const files = await this.backend.list();
@@ -488,7 +485,7 @@ export class StorageManager {
     for (const path of Object.keys(previous)) {
       if (next.files[path]) continue;
       changed = true;
-      this.diskVersions.delete(path); this.noteCache.delete(path); this.layoutHashes.delete(path);
+      this.diskVersions.delete(path); this.noteCache.delete(path);
     }
     if (changed || (!this.indexed && this.hasHistory)) {
       // A restored article at a previously renamed path owns its own draft.
@@ -589,7 +586,7 @@ export class StorageManager {
       await this.backend.write(backup, bytes);
       await this.backend.remove(path);
       delete this.manifest.files[path];
-      this.noteCache.delete(path); this.diskVersions.delete(path); this.layoutHashes.delete(path);
+      this.noteCache.delete(path); this.diskVersions.delete(path);
       await this.persistIndex();
     });
     this.emit({ type: 'files' }); return backup;
@@ -602,7 +599,7 @@ export class StorageManager {
       if (await this.backend.read(target)) throw new Error('同名の記事があるため復元できません。');
       const document = publicationDocument(decoder.decode(bytes));
       const publication = document.publication ? { ...document.publication, visibility: 'private' as const, parent: document.publication.revision, revision: crypto.randomUUID() } : undefined;
-      await this.writeNoteBytes(target, encoder.encode(withPublication(normalizeMarkdownLayout(document.body), publication)));
+      await this.writeNoteBytes(target, encoder.encode(withPublication(document.body, publication)));
     });
     this.emit({ type: 'files' });
   }
@@ -668,39 +665,6 @@ export class StorageManager {
     });
     this.emit({ type: 'files' });
     return savedPath;
-  }
-  /** Normalize existing files once per content version. Keep original bytes,
-   * filenames, publication intent and edit dates; never touch deleted notes. */
-  async migrateMarkdownLayout(): Promise<number> {
-    let count = 0;
-    await this.exclusive(async () => {
-      const changes: { path: string; before: Uint8Array; bytes: Uint8Array; entry: IndexEntry }[] = [];
-      for (const [path, entry] of Object.entries(this.manifest.files)) {
-        if (!/\.md$/i.test(path) || this.layoutHashes.get(path) === entry.sha256) continue;
-        const before = await this.backend.read(path);
-        if (!before) continue;
-        const document = publicationDocument(decoder.decode(before));
-        const body = normalizeMarkdownLayout(document.body);
-        if (body === document.body) { this.layoutHashes.set(path, entry.sha256); continue; }
-        changes.push({ path, before, bytes: encoder.encode(withPublication(body, document.publication)), entry });
-      }
-      if (!changes.length) return;
-      const backup = `.trash/markdown-layout-${crypto.randomUUID()}`;
-      // Complete all backups before replacing the first original.
-      for (const item of changes) await this.backend.write(`${backup}/${item.path}`, item.before);
-      try {
-        for (const item of changes) await this.writeIndexed(item.path, item.bytes, { ...item.entry, sha256: await sha256(item.bytes) });
-        await this.persistIndex();
-      } catch (error) {
-        for (const item of changes) { await this.backend.write(item.path, item.before); this.manifest.files[item.path] = item.entry; }
-        await this.persistIndex();
-        throw error;
-      }
-      for (const item of changes) this.layoutHashes.set(item.path, this.manifest.files[item.path].sha256);
-      count = changes.length;
-    });
-    if (count) this.emit({ type: 'files' });
-    return count;
   }
   private async renameNotes(moves: ReadonlyMap<string, string>) {
     if (!moves.size) return;

@@ -61,7 +61,6 @@ export class FolderStorage extends StorageManager {
     return path;
   }
   override async migrateNoteNames() { return 0; }
-  override async migrateMarkdownLayout() { return 0; }
   get status(): FolderStatus {
     const pending = this.records.filter(r => r.kind === 'pending').length;
     const conflicts = this.records.filter(r => r.kind === 'conflict').length;

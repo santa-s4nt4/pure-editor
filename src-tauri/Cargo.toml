@@ -1,6 +1,6 @@
 [package]
 name = "pure-editor"
-version = "0.2.3"
+version = "0.2.4"
 description = "pure — a quiet place to write"
 authors = ["pure"]
 edition = "2021"

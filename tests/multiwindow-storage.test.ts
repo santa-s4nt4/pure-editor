@@ -101,44 +101,47 @@ describe('複数ウィンドウの保存', () => {
     expect(await book.readNote(path)).toContain('更新済み');
   });
 
-  it('既存 Markdown を一括修正し、原本・名前・編集日時・公開設定を維持する', async () => {
-    const { a, b, files } = await windows(); const encode = (value: string) => new TextEncoder().encode(value);
-    const publication = { repository: 'test/notes', branch: 'main', visibility: 'public' as const, revision: '11111111-1111-4111-8111-111111111111', parent: null };
-    const first = await a.createNote('A'); const second = await a.createNote('B');
-    const original = withPublication('# A\n\n- item\n2025.1', publication);
-    files.set(first, encode(original)); files.set(second, encode('# B\n\n- parent\n  - child\n2024.1'));
+  it('公開した記事を別ウィンドウで開き直しても箇条書きの後の改行を保持する', async () => {
+    const { a, b, files } = await windows();
+    const publication = { repository: 'test/notes', branch: 'main', visibility: 'public' as const, revision: crypto.randomUUID(), parent: null };
+    const path = await a.createNote('A');
+    const body = '# A\n\n- item\n2025.1\n- next\n\n2024.1';
+    const original = withPublication(body, publication);
+    files.set(path, new TextEncoder().encode(original));
     await a.refresh();
-    const before = parseManifest(files.get('.pure-index.json')!).files[first];
-    expect(await a.migrateMarkdownLayout()).toBe(2);
-    const fixed = files.get(first)!; const document = publicationDocument(new TextDecoder().decode(fixed));
-    expect(document.body).toBe('# A\n\n- item\n\n2025.1'); expect(document.publication).toEqual(publication);
-    const entry = parseManifest(files.get('.pure-index.json')!).files[first];
-    expect(entry.updatedAt).toBe(before.updatedAt); expect(entry.sha256).toBe(await sha256(fixed));
-    expect([...files.entries()].some(([path, bytes]) => path.startsWith('.trash/markdown-layout-') && new TextDecoder().decode(bytes) === original)).toBe(true);
-    const backups = [...files.keys()].filter(path => path.startsWith('.trash/markdown-layout-')).length;
-    expect(await a.migrateMarkdownLayout()).toBe(0); expect(await b.migrateMarkdownLayout()).toBe(0);
-    expect([...files.keys()].filter(path => path.startsWith('.trash/markdown-layout-')).length).toBe(backups);
-    expect((await a.listNotes()).map(note => note.path).sort()).toEqual([first, second].sort());
+    const before = parseManifest(files.get('.pure-index.json')!).files[path];
+    await b.initialize();
+    expect(await b.readNote(path)).toBe(body);
+    const entry = parseManifest(files.get('.pure-index.json')!).files[path];
+    expect(entry).toEqual(before);
+    expect(entry.sha256).toBe(await sha256(files.get(path)!));
+    expect(new TextDecoder().decode(files.get(path)!)).toBe(original);
+    expect([...files.keys()].some(key => key.startsWith('.trash/markdown-layout-'))).toBe(false);
   });
 
-  it('空行の補完だけでは、次の保存で誤った競合コピーを作らない', async () => {
-    const { a } = await windows(); const path = await a.createNote('記事'); const original = '# 記事\n\n- item\n2025.1';
+  it('リスト直後の空行の削除を保存し、続けて編集しても競合コピーを作らない', async () => {
+    const { a, b } = await windows(); const path = await a.createNote('記事');
+    const original = '# 記事\n\n- item\n\n2025.1';
+    const compact = original.replace('item\n\n', 'item\n');
     await a.saveNamedNote(path, original);
-    await a.saveNamedNote(path, original + '\n追記', original);
+    await a.saveNamedNote(path, compact, original);
+    expect(await b.readNote(path)).toBe(compact);
+    await a.saveNamedNote(path, compact + '\n追記', compact);
     expect((await a.listNotes()).filter(note => note.path.includes('conflict'))).toHaveLength(0);
-    expect(await a.readNote(path)).toContain('- item\n\n2025.1\n追記');
+    expect(await b.readNote(path)).toBe(compact + '\n追記');
   });
 
-  it('一括修正の途中で保存に失敗しても元の本文と索引に戻し、原本も残す', async () => {
-    const { a, files } = await windows(); const encode = (value: string) => new TextEncoder().encode(value);
-    const first = await a.createNote('A'); const second = await a.createNote('B');
-    files.set(first, encode('# A\n\n- item\n2025')); files.set(second, encode('# B\n\n- item\n2024')); await a.refresh();
-    const before = new Map([...files].map(([path, bytes]) => [path, bytes.slice()]));
-    const write = a.backend.write.bind(a.backend); let failed = false;
-    a.backend.write = async (path, bytes) => { if (path === second && !failed) { failed = true; throw new Error('保存失敗'); } await write(path, bytes); };
-    await expect(a.migrateMarkdownLayout()).rejects.toThrow('保存失敗');
-    expect(files.get(first)).toEqual(before.get(first)); expect(files.get(second)).toEqual(before.get(second));
-    expect(parseManifest(files.get('.pure-index.json')!)).toEqual(parseManifest(before.get('.pure-index.json')!));
-    expect([...files.keys()].filter(path => path.startsWith('.trash/markdown-layout-'))).toHaveLength(2);
+  it('復元した記事は非公開に戻し、本文の空行は増減させない', async () => {
+    const { a, files } = await windows();
+    const path = await a.createNote('復元');
+    const original = '# 復元\n\n- parent\n  - child\n2025.4\n- next\n\n本文\n';
+    await a.saveNote(path, original);
+    const publication = { repository: 'test/notes', branch: 'main', visibility: 'public' as const, revision: crypto.randomUUID(), parent: null };
+    await a.setPublication(path, publication);
+    const backup = await a.deleteNote(path);
+    await a.restoreNote(path, backup);
+    const restored = publicationDocument(new TextDecoder().decode(files.get(path)!));
+    expect(restored.body).toBe(original);
+    expect(restored.publication).toMatchObject({ visibility: 'private', parent: publication.revision });
   });
 });

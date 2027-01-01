@@ -3,7 +3,7 @@ import { parser } from '@lezer/markdown';
 import { normalizeMarkdownLayout } from '../src/lib/markdown-layout';
 import { toMarkdown } from '../src/lib/transformer';
 
-describe('Markdown のリスト境界', () => {
+describe('Scrapbox 取り込み時の Markdown のリスト境界', () => {
   it('箇条書きの後の日付を、直前の項目や子リストへ取り込ませない', () => {
     const source = '## Work Experience\n2026.4 - Current\n- Creative\n2025.4 - 2026.3\n- Researcher\n  - Project\n2024.12\n- Award';
     const result = normalizeMarkdownLayout(source);
@@ -41,9 +41,11 @@ describe('Markdown のリスト境界', () => {
     expect(normalizeMarkdownLayout(frontmatter + '\n- item\n2025')).toBe(frontmatter + '\n- item\n\n2025');
   });
 
-  it('改行コードと末尾改行を維持し、URL 変換と一緒に保存する', () => {
+  it('取り込み時の補完を通常の保存で行わず、URL 変換でも改行を維持する', () => {
     expect(normalizeMarkdownLayout('- item\r\n2025.1\r\n')).toBe('- item\r\n\r\n2025.1\r\n');
-    expect(toMarkdown('- [https://example.com label]\n2025.1')).toBe('- [label](https://example.com)\n\n2025.1');
+    expect(toMarkdown('- [https://example.com label]\n2025.1')).toBe('- [label](https://example.com)\n2025.1');
+    const source = 'intro\r\n2. first\r\n3. next\r\n- item  \r\n2026.01\r\n\r\n\r\nend\r\n';
+    expect(toMarkdown(source)).toBe(source);
     expect(normalizeMarkdownLayout('a\nb')).toBe('a\nb');
   });
 });

@@ -8,18 +8,18 @@ async function files(page: Page) {
   });
 }
 
-test('保存する Markdown にリスト境界を補い、続けて編集しても競合を誤検出しない', async ({ page }) => {
+test('リスト直後の改行を増やさず、続けて編集しても競合を誤検出しない', async ({ page }) => {
   await page.goto('/'); await expect(page.locator('.writing-surface')).toHaveAttribute('aria-busy', 'false');
   await page.keyboard.press('Meta+n'); const editor = page.getByRole('textbox', { name: 'ノート本文' });
   const text = '# 書式の保存\n\n2026.4\n- Creative\n2025.4\n- Researcher\n  - Project\n2024.12\n- Award';
   await editor.fill(text); await editor.press('Meta+s');
-  await expect.poll(async () => (await files(page)).find(file => file.path.startsWith('書式の保存--'))?.text).toContain('- Creative\n\n2025.4');
+  await expect.poll(async () => (await files(page)).find(file => file.path.startsWith('書式の保存--'))?.text).toBe(text);
   await editor.fill(text + '\n次の本文'); await editor.press('Meta+s');
-  await expect.poll(async () => (await files(page)).find(file => file.path.startsWith('書式の保存--'))?.text).toContain('- Award\n\n次の本文');
+  await expect.poll(async () => (await files(page)).find(file => file.path.startsWith('書式の保存--'))?.text).toBe(text + '\n次の本文');
   expect((await files(page)).filter(file => file.path.endsWith('.md') && !file.path.startsWith('.') && file.path.includes('conflict'))).toHaveLength(0);
 });
 
-test('既存 Markdown は起動時に原本を残して修正し、コードと編集日時は保つ', async ({ page }) => {
+test('再起動で既存のリストとコードの改行や編集日時を変えない', async ({ page }) => {
   await page.goto('/'); await expect(page.locator('.writing-surface')).toHaveAttribute('aria-busy', 'false');
   const path = '既存--11111111111111111111111111111111.md';
   const codePath = 'コード--22222222222222222222222222222222.md';
@@ -31,11 +31,11 @@ test('既存 Markdown は起動時に原本を残して修正し、コードと�
   }, { path, codePath, original, code, updatedAt });
   await page.reload(); await expect(page.locator('.writing-surface')).toHaveAttribute('aria-busy', 'false');
   const rows = await files(page);
-  expect(rows.find(file => file.path === path)?.text).toBe('# 既存\n\n- parent\n  - child\n\n2025.1');
+  expect(rows.find(file => file.path === path)?.text).toBe(original);
   expect(rows.find(file => file.path === codePath)?.text).toBe(code);
   const backups = rows.filter(file => file.path.startsWith('.trash/markdown-layout-'));
-  expect(backups).toHaveLength(1); expect(backups[0].text).toBe(original);
+  expect(backups).toHaveLength(0);
   expect(JSON.parse(rows.find(file => file.path === '.pure-index.json')!.text).files[path].updatedAt).toBe(updatedAt);
   await page.reload(); await expect(page.locator('.writing-surface')).toHaveAttribute('aria-busy', 'false');
-  expect((await files(page)).filter(file => file.path.startsWith('.trash/markdown-layout-'))).toHaveLength(1);
+  expect((await files(page)).filter(file => file.path.startsWith('.trash/markdown-layout-'))).toHaveLength(0);
 });

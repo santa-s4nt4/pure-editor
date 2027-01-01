@@ -52,7 +52,7 @@ describe('外部フォルダと端末内の保護領域', () => {
     expect((await manager.listNotes(false))[0].title).toBe('記事');
     expect(shared.read).not.toHaveBeenCalled();
     await manager.readNote('記事.md');
-    await manager.migrateNoteNames(); await manager.migrateMarkdownLayout();
+    await manager.migrateNoteNames();
     expect(shared.read).toHaveBeenCalledTimes(1);
     expect(manager.publishPaths.size).toBe(0);
     shared.denied = true;
@@ -219,6 +219,18 @@ describe('外部フォルダと端末内の保護領域', () => {
     expect(text).toContain('![](assets/a.webp)');
     expect(await manager.saveNamedNote('sub/from.md', text!.replace('友達', '友人'), text!)).toBe('sub/from.md');
     expect(shared.text('sub/from.md')).toBe(body.replace('友達', '友人'));
+  });
+
+  it('公開した記事の箇条書きの直後も、入力した改行だけを残して共有する', async () => {
+    const initial = '# About\n\n- 実績\n\n2025.1\n- 制作\n\n次の段落';
+    const edited = initial.replace('実績\n\n', '実績\n');
+    const shared = new Memory({ 'About.md': withPublication(initial, publication) });
+    const manager = build(shared);
+    expect(await manager.readNote('About.md')).toBe(initial);
+    await manager.saveNamedNote('About.md', edited, initial);
+    expect(publicationDocument(shared.text('About.md'))).toEqual({ publication, body: edited });
+    expect(await build(shared).readNote('About.md')).toBe(edited);
+    expect(manager.status.conflicts).toBe(0);
   });
 
   it('画像を取得できないまま本文だけを書き込まない', async () => {
