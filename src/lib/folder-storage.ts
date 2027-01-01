@@ -2,7 +2,7 @@ import { StorageManager, sha256, type LocalBackend, type LocalFile, type Note } 
 import { folderKey, folderPath, type CheckedBackend, type Folder } from './folder-backend';
 import { diskImagePaths } from './image-paths';
 import { filenameTitle, namedNotePath, noteId, renameNoteLinks } from './note-filenames';
-import { extractTags, fromMarkdown, mapImagePaths, noteTitle, toMarkdown } from './transformer';
+import { extractTags, fromMarkdown, localImagePath, mapImagePaths, noteTitle, toMarkdown } from './transformer';
 import { publicationDocument, withPublication, type Publication } from './publication';
 import { workspaceLock } from './workspace';
 import { isPaperPath } from './paper-notebook';
@@ -44,7 +44,8 @@ export class FolderStorage extends StorageManager {
   private changed = false;
   private readonly imageReads = new Map<string, Promise<Uint8Array>>();
   private lastChecked = '';
-  private readonly imageListeners = new Set<(changed: ReadonlySet<string>) => void>();
+  private readonly imageQueue: (() => void)[] = [];
+  private downloading = 0;
   private statusListener?: (status: FolderStatus) => void;
   readonly publishPaths = new Set<string>();
   constructor(readonly folder: Folder, readonly shared: CheckedBackend, readonly device: LocalBackend, private owner = 'main') {
@@ -127,7 +128,7 @@ export class FolderStorage extends StorageManager {
     if (requireAccess) await this.refresh();
   }
   override async reloadSharedState() { await this.locked(async () => {}); }
-  override async refresh() {
+  override async refresh(verify = false) {
     const images = new Set<string>();
     const changed = await this.locked(async () => {
       let rows: LocalFile[];
@@ -147,10 +148,10 @@ export class FolderStorage extends StorageManager {
         if (id) candidates.set(id, candidates.has(id) ? null : row.path);
         const old = this.files.get(folderPath(row.path));
         if (old && old.stamp === row.stamp && old.updatedAt === row.updatedAt) {
-          if (old.stale && asset(row.path)) images.add(row.path);
+          if (old.stale && asset(row.path)) images.add(sameName(row.path));
           continue;
         }
-        if (asset(row.path)) images.add(row.path);
+        if (asset(row.path)) images.add(sameName(row.path));
         const next = { ...old, ...row, stale: !!old?.hash };
         if (next.note) next.note = { ...next.note, updatedAt: row.updatedAt };
         this.files.set(row.path, next); this.changed = true;
@@ -181,13 +182,15 @@ export class FolderStorage extends StorageManager {
       this.unlisted = recheck;
       return this.changed;
     });
-    for (const listener of this.imageListeners) listener(images);
+    this.refreshImages(verify ? undefined : images);
     return changed;
   }
   // The list can be displayed immediately. Refresh metadata for previously
   // opened notes in small batches, without eagerly downloading a whole library.
-  async refreshMetadata(limit = 6) {
-    const pending = [...this.files.values()].filter(file => file.stale && file.note && !this.own(file.path))
+  async refreshMetadata(limit = 6, visible: readonly string[] = []) {
+    const targets = new Set(visible);
+    const pending = [...this.files.values()].filter(file =>
+      !asset(file.path) && (file.stale && file.note || targets.has(file.path)) && !this.own(file.path))
       .sort((a, b) => b.updatedAt - a.updatedAt);
     const start = pending.findIndex(file => file.path === this.lastChecked) + 1;
     const stale = pending.slice(start).concat(pending.slice(0, start)).slice(0, limit);
@@ -198,9 +201,11 @@ export class FolderStorage extends StorageManager {
       try { bytes = await this.shared.read(item.path); }
       catch { continue; }
       if (!bytes) continue;
+      const hash = await sha256(bytes);
+      if (!item.stale && hash === item.hash) continue;
       await this.locked(async () => {
         const current = this.files.get(item.path);
-        if (!current?.stale || current.stamp !== item.stamp || current.updatedAt !== item.updatedAt || this.own(item.path)) return;
+        if (!current || current.hash !== item.hash || current.stamp !== item.stamp || current.updatedAt !== item.updatedAt || this.own(item.path)) return;
         await this.cache(item.path, bytes, item.updatedAt);
         updated = true;
       });
@@ -248,7 +253,7 @@ export class FolderStorage extends StorageManager {
     const bytes = hash ? await this.original(hash) : await this.shared.read(path);
     return bytes ? editorText(bytes, path) : null;
   }
-  override async readNote(path: string) {
+  override async readNote(path: string, accept = () => true) {
     if (isPaperPath(path)) return super.readNote(path);
     return this.locked(async () => {
       path = this.resolvePath(folderPath(path));
@@ -256,7 +261,8 @@ export class FolderStorage extends StorageManager {
       if (record) return editorText(await this.original(record.hash), path);
       const bytes = await this.fetchBytes(path);
       if (!bytes) return null;
-      this.opened.set(path, await sha256(bytes));
+      const hash = await sha256(bytes);
+      if (accept()) this.opened.set(path, hash);
       return editorText(bytes, path);
     });
   }
@@ -291,14 +297,19 @@ export class FolderStorage extends StorageManager {
   private async ensureAssets(bytes: Uint8Array, path: string, expected?: string) {
     const images = new Set<string>();
     mapImagePaths(editorText(bytes, path), value => {
-      if (/^assets\/[^/]+\.webp$/i.test(value)) images.add(folderPath(value));
+      const key = localImagePath(value);
+      if (key) images.add(folderPath(key));
       return value;
     });
     // Existing references are already on disk. Don't fetch an entire photo
     // essay on every keystroke; verify only inserted images before the article.
     if (images.size && expected && expected !== 'absent') {
       const previous = await this.original(expected);
-      mapImagePaths(editorText(previous, path), value => { images.delete(value); return value; });
+      mapImagePaths(editorText(previous, path), value => {
+        const key = localImagePath(value);
+        if (key) images.delete(key);
+        return value;
+      });
     }
     for (const image of images) {
       const staged = this.records.find(entry => entry.path === image && entry.kind !== 'deleted');
@@ -402,9 +413,14 @@ export class FolderStorage extends StorageManager {
     await this.locked(async () => { await this.apply(await this.stage(path, bytes, 'absent')); });
     return path;
   }
-  override onImageRefresh(listener: (changed: ReadonlySet<string>) => void) {
-    this.imageListeners.add(listener);
-    return () => { this.imageListeners.delete(listener); };
+  private async download(path: string) {
+    if (this.downloading >= 3) await new Promise<void>(resolve => this.imageQueue.push(resolve));
+    else this.downloading++;
+    try { return await this.shared.read(path); }
+    finally {
+      const next = this.imageQueue.shift();
+      if (next) next(); else this.downloading--;
+    }
   }
   // File providers may spend seconds downloading a placeholder. Do not keep the
   // note/save lock while waiting for it, or queue every image behind the first.
@@ -416,7 +432,7 @@ export class FolderStorage extends StorageManager {
       try { return await this.original(item.hash); } catch { /* Refill from the provider. */ }
     }
     let bytes: Uint8Array | null;
-    try { bytes = await this.shared.read(path); }
+    try { bytes = await this.download(path); }
     catch (error) {
       if (item?.hash && !reload) return this.original(item.hash);
       throw error;
@@ -425,6 +441,7 @@ export class FolderStorage extends StorageManager {
       if (item?.hash && !reload) return this.original(item.hash);
       throw new Error('画像をまだ取得できません。');
     }
+    if (item?.hash && !item.stale && reload && await sha256(bytes) === item.hash) return bytes;
     await this.locked(async () => {
       const current = this.files.get(path);
       if (current?.stamp !== item?.stamp || current?.updatedAt !== item?.updatedAt ||

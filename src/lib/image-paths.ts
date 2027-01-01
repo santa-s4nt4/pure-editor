@@ -1,4 +1,4 @@
-import { mapImagePaths } from './transformer';
+import { decodeImageDestination, localImagePath, mapImagePaths } from './transformer';
 
 function normalized(path: string): string {
   const parts: string[] = [];
@@ -18,15 +18,24 @@ export function diskImagePaths(text: string, notePath: string, notesFolder: stri
   const directory = normalized(`${notesFolder}/${notePath.split('/').slice(0, -1).join('/')}`);
   const images = normalized(imagesFolder);
   return mapImagePaths(text, source => {
-    let path: string;
-    try { path = decodeURIComponent(source); } catch { return source; }
     if (toDisk) {
-      if (!/^assets\/[^/]+\.webp$/i.test(path)) return source;
+      const path = localImagePath(source);
+      if (!path) return source;
       return encoded(relative(directory, `${images}/${path.slice(7)}`));
     }
-    if (/^[a-z]+:/i.test(path)) return source;
+    const path = decodeImageDestination(source);
+    if (!path || path.startsWith('//')) return source;
+    // Only leading parent components can be part of a relative image URL.
+    // Do not normalize an invalid assets/sub/../name into an allowed key.
+    const parts = path.split('/');
+    const parents = parts.filter(part => part === '..').length;
+    if (parents && (path.startsWith('/') || parents > directory.split('/').filter(Boolean).length
+      || parts.slice(0, parents).some(part => part !== '..'))) return source;
     const absolute = normalized(path.startsWith('/') ? path : `${directory}/${path}`);
     if (!absolute.startsWith(`${images}/`) || absolute.slice(images.length + 1).includes('/')) return source;
-    return `assets/${absolute.slice(images.length + 1)}`;
+    // Internal Markdown still contains URLs. Escape a physical '%' so e.g.
+    // the literal filename photo%20.webp survives a later URL decode.
+    const name = absolute.slice(images.length + 1).replace(/[%<>()?#]/g, encoded);
+    return `assets/${name}`;
   });
 }

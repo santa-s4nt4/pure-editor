@@ -42,6 +42,30 @@ function base64(bytes: Uint8Array) {
   return btoa(text);
 }
 
+// A suspended Files provider may never reply to an outstanding IPC request.
+// Only reads are safe to abandon. A write must always return its real result.
+async function readRequest<T>(request: Promise<T>) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error('PURE_DOWNLOAD')), 25_000);
+  });
+  try { return await Promise.race([request, timeout]); }
+  finally { clearTimeout(timer); }
+}
+
+// Uint8Array.from(string, ...) allocates an intermediate array of characters.
+// Decode into one buffer to keep peak memory bounded on iPhone.
+function decodeFile(encoded: string) {
+  const length = encoded.length * 3 / 4 - (encoded.endsWith('==') ? 2 : encoded.endsWith('=') ? 1 : 0);
+  const bytes = new Uint8Array(length);
+  let offset = 0;
+  for (let i = 0; i < encoded.length; i += 32768) {
+    const chunk = atob(encoded.slice(i, i + 32768));
+    for (let j = 0; j < chunk.length; j++) bytes[offset++] = chunk.charCodeAt(j);
+  }
+  return bytes;
+}
+
 export async function exportFile(path: string, bytes: Uint8Array) {
   const name = safeRelativePath(path).split('/').at(-1)!;
   if (ios) return invoke<boolean>('folder_export', { name, data: base64(bytes) });
@@ -70,14 +94,14 @@ export class FolderBackend implements CheckedBackend {
   async scan() {
     // A provider can deliver only some entries while it downloads a directory.
     // Copy and rename still use the strict listing and must fail on omissions.
-    const result = await invoke<{ files: LocalFile[]; partial: boolean }>('folder_io', {
+    const result = await readRequest(invoke<{ files: LocalFile[]; partial: boolean }>('folder_io', {
       root: this.root, identity: this.identity, operation: 'refresh', path: '',
-    });
+    }));
     return { files: result.files.map(row => ({ ...row, path: folderPath(row.path) })), partial: result.partial };
   }
   async read(path: string) {
-    const encoded = await invoke<string | null>('folder_io', { root: this.root, identity: this.identity, operation: 'read', path: folderPath(path) });
-    return encoded === null ? null : Uint8Array.from(atob(encoded), c => c.charCodeAt(0));
+    const encoded = await readRequest(invoke<string | null>('folder_io', { root: this.root, identity: this.identity, operation: 'read', path: folderPath(path) }));
+    return encoded === null ? null : decodeFile(encoded);
   }
   writeChecked(path: string, bytes: Uint8Array, expected: string) {
     return invoke<void>('folder_io', { root: this.root, identity: this.identity, operation: 'write', path: folderPath(path), expected, data: base64(bytes) });

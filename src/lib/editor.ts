@@ -130,10 +130,12 @@ class ImageWidget extends WidgetType {
     const observer = new ResizeObserver(() => view.requestMeasure());
     observer.observe(figure);
     let stopped = false, loading = false, failed = false, objectUrl = '', attempts = 0;
+    let requested = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const delays = [1200, 4000, 12000, 30000];
     const load = async (reload = false) => {
-      if (loading || stopped) return;
+      if (stopped) return;
+      if (loading) { requested ||= reload; return; }
       clearTimeout(timer);
       loading = true;
       retry.disabled = true;
@@ -145,8 +147,14 @@ class ImageWidget extends WidgetType {
         const candidate = new Image();
         candidate.alt = this.alt;
         candidate.decoding = 'async';
-        candidate.src = url;
-        await candidate.decode();
+        // WebKit can reject decode() before an off-DOM image has finished
+        // loading. Keep the previous image until its replacement is ready.
+        await new Promise<void>((resolve, reject) => {
+          const deadline = setTimeout(reject, 12_000);
+          candidate.onload = () => { clearTimeout(deadline); resolve(); };
+          candidate.onerror = () => { clearTimeout(deadline); reject(); };
+          candidate.src = url!;
+        });
         if (stopped) return;
         if (objectUrl) URL.revokeObjectURL(objectUrl);
         open.replaceChildren(candidate);
@@ -160,7 +168,7 @@ class ImageWidget extends WidgetType {
         failed = true;
         retry.hidden = false; retry.disabled = false;
         retry.textContent = '画像を再読み込み';
-        if (this.storage.onImageRefresh && attempts < delays.length) {
+        if (native && attempts < delays.length) {
           timer = setTimeout(() => {
             if (document.visibilityState === 'visible') void load(true);
           }, delays[attempts++]);
@@ -168,14 +176,16 @@ class ImageWidget extends WidgetType {
       } finally {
         if (url) URL.revokeObjectURL(url);
         loading = false;
+        if (requested && !stopped) { requested = false; void load(true); }
       }
     };
     retry.onclick = () => { attempts = 0; void load(true); };
-    const unsubscribe = this.storage.onImageRefresh?.(changed => {
-      if (failed || changed.has(this.path)) void load(true);
+    const key = this.path.normalize('NFC').toLowerCase();
+    const unsubscribe = this.storage.onImageRefresh(changed => {
+      if (failed || !changed || changed.has(key)) void load(true);
     });
     imageCleanups.set(figure, () => {
-      stopped = true; clearTimeout(timer); unsubscribe?.(); observer.disconnect();
+      stopped = true; clearTimeout(timer); unsubscribe(); observer.disconnect();
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     });
     void load();

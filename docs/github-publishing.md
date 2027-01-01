@@ -1,20 +1,17 @@
 # GitHub で記事を公開する
 
-pure で公開を選んだ Markdown と参照画像だけを、記事専用の公開リポジトリへ保存します。
-poin7s.com は pure から公開した記事の一覧と本文だけを読み込みます。Scrapbox 連携は廃止しており、以前の Scrapbox 記事はサイトに表示しません。元の Scrapbox の記事は削除しません。
-About ページは pure でタイトルを `About` にして公開した記事を読み込みます。大文字・小文字は区別せず、同名が複数なら最終更新の新しい記事を使います。About 記事は Works・Memorandum・関連記事の一覧には表示しません。未公開・取り下げ時は「プロフィールは準備中です。」と表示します。
-既存記事・新規記事はすべて初期状態で非公開です。今回、実際の記事を公開にはしていません。
+pure は、公開を選んだ記事の本文・タグと参照画像を GitHub の公開リポジトリに保存します。記事は初期状態では非公開です。Web サイトに表示する場合は、公開先の `index.json` と Markdown を読み込む仕組みを別途用意してください。
 
 ## 最初の設定（Mac・iPhone）
 
-公開先は [santa-s4nt4/pure-notes](https://github.com/santa-s4nt4/pure-notes)、ブランチは `main` です。空の公開一覧を用意済みです。
+記事専用の公開リポジトリを用意します。例は `your-account/your-notes`、ブランチは `main` です。自分のリポジトリ名とブランチ名に置き換えてください。新規作成時は README を追加するなどして、対象ブランチに最初のコミットを作っておきます。
 
 1. GitHub の [Fine-grained personal access tokens](https://github.com/settings/personal-access-tokens) を開き、**Generate new token** を選びます。
-2. Resource owner を `santa-s4nt4` にします。名前は `pure-publishing` など。期限は運用に合わせて選び、期限切れ前に更新してください。
-3. Repository access は **Only select repositories**、対象は **pure-notes だけ**にします。
+2. Resource owner に公開先の所有者を指定します。名前は `pure-publishing` など。期限は運用に合わせて選び、期限切れ前に更新してください。
+3. Repository access は **Only select repositories**、対象は **記事専用のリポジトリだけ**にします。
 4. Repository permissions の **Contents を Read and write** にします。Metadata の読み取りは自動で付きます。他の権限は不要です。
 5. トークンを発行し、pure の設定（Mac は `⌘ ,`、iPhone は `⋯` の上部にある「設定」）を開きます。
-6. 「GitHub に公開」に、リポジトリ `santa-s4nt4/pure-notes`、ブランチ `main`、発行したトークンを入力し「設定を保存」を押します。
+6. 「GitHub に公開」に、リポジトリ `your-account/your-notes`、ブランチ `main`、発行したトークンを入力し「設定を保存」を押します。
 
 トークンは端末ごとのキーチェーンに保存します。Markdown、共有フォルダ、GitHub、サイトの JavaScript、設定 JSON には保存しません。Mac と iPhone ではそれぞれ設定してください。ブラウザの開発プレビューでは GitHub 公開を利用できません。
 
@@ -27,11 +24,7 @@ About ページは pure でタイトルを `About` にして公開した記事�
 記事を開き、**`⋯` →「公開範囲」のスイッチをオン**にします。macOS の `⋯` はウィンドウ右上、iPhone は右下です。`⌘ L` のコマンド一覧から「この記事を公開する」も選べます。
 本文・タグ・記事から参照するローカル画像が GitHub に保存されます。公開中の記事を編集すると、自動保存後に公開先も更新します。
 
-- `[art work]` / `[client work]` がある記事: poin7s.com の **Works**。
-- それ以外の記事: **Memorandum**。タグを付けなくても表示します。
-- `[tag]`、見出し、箇条書き、チェックリスト、画像、YouTube・Vimeo を表示できます。リンクは `[URL 表示名]`・`[表示名 URL]` のどちらでも書けます。
-- 記事の URL は `https://poin7s.com/viewer.html?post=<記事ID>`。タイトルを変更しても URL は変わりません。
-- トップ画面の「すべて / 非公開 / 公開」で公開設定を絞り込めます。
+トップ画面の「すべて / 非公開 / 公開」で記事を絞り込めます。
 
 **`⋯` の公開スイッチをオフ**にするか「この記事を非公開にする」を選ぶと、公開一覧・本文・他の公開記事が使っていない画像を、同じコミットで取り下げます。ローカルの記事は残ります。`⋯` の「この記事を削除」から記事を削除できます。公開記事をアプリから削除するときも、先に取り下げます。接続できなければ削除を中断します。元に戻した記事は非公開です。
 
@@ -49,16 +42,16 @@ GitHub への公開と、各クラウドサービスによるファイル転送�
 
 Mac・iPhone で濁点などのファイル名の内部表現（NFC / NFD）が違っても、同じパスとして比較します。同じ本文に対してファイル名の内部表現だけを理由に「新しい公開版があります」と判定したり、公開し直したりしません。
 
-poin7s.com はページを開いた時点の公開一覧を読みます。すでに開いているページや GitHub の配信キャッシュには反映の遅れがあり得るため、更新後はサイトを再読み込みしてください。
+Web サイトで記事を配信する場合、キャッシュの影響で反映に時間がかかることがあります。
 
 公開したファイルを Finder 等で外から削除しても、GitHub の記事は自動では取り下げません。**取り下げは pure の公開切り替えから行ってください。** 公開先を変更する場合も、元の公開先で各記事を取り下げてから変更します。
 
 ## 保存形式
 
-- `posts/<元の Markdown ファイル名>.md`: 公開本文。内部の公開設定コメントは含めません。
-- `assets/<画像の SHA-256>.webp`: 公開記事が使用するローカル画像。複数記事で共有する画像は、最後の記事が取り下げられるまで保持します。
-- `index.json`: タイトル、タグ、更新日時、本文・画像パスと公開設定の世代情報。非公開記事の一覧は含みません。取り下げた記事は ID と設定 ID だけが残り、古い端末からの再公開を防ぎます。
+- `posts/<記事ID付きのファイル名>.md` に本文を保存します。内部の公開設定コメントは含めません。
+- `assets/<画像の SHA-256>.webp` に公開記事が使用するローカル画像を保存します。複数記事で共有する画像は、最後の記事が取り下げられるまで保持します。
+- `index.json` にタイトル、タグ、更新日時、本文・画像パスと公開設定の世代情報を保存します。非公開記事の一覧は含みません。取り下げた記事は ID と設定 ID だけが残り、古い端末からの再公開を防ぎます。
 
 本文・画像・一覧は Git Database API で1つのコミットにまとめ、`force: false` で更新します。同時更新やファイルの変更が発生した場合は処理を止めて再同期します。サイト側にトークンは不要です。
 
-公式仕様: [Git Database API](https://docs.github.com/en/rest/guides/using-the-rest-api-to-interact-with-your-git-database)、[Fine-grained token の作成](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens)。
+詳しくは [Git Database API](https://docs.github.com/en/rest/guides/using-the-rest-api-to-interact-with-your-git-database)、[Fine-grained token の作成](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens) を参照してください。

@@ -281,7 +281,7 @@ it('Paper は自動改名せず、同じ.paperの名前のまま読み書きす�
 });
 
 describe('記事の公開設定', () => {
-  const publication = { repository: 'santa-s4nt4/pure-notes', branch: 'main', visibility: 'public' as const, revision: '11111111-1111-4111-8111-111111111111', parent: null };
+  const publication = { repository: 'your-account/your-notes', branch: 'main', visibility: 'public' as const, revision: '11111111-1111-4111-8111-111111111111', parent: null };
   it('既存記事は非公開で、公開設定は本文に表示せず、名前変更や再起動後も維持する', async () => {
     const a = await setup();
     const path = await a.manager.createNote('公開テスト'); await a.manager.saveNote(path, '# 公開テスト\n\n[tag]');

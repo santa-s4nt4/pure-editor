@@ -2,6 +2,7 @@ import { For, Show, createEffect, createMemo, createSelector, createSignal, onCl
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { invoke } from '@tauri-apps/api/core';
 import { EditorView } from '@codemirror/view';
+import { Transaction } from '@codemirror/state';
 import { createEditor } from './lib/editor';
 import { isExternalUrl, noteTitle, pagePath, toMarkdown, type Reference } from './lib/transformer';
 import { StorageManager, switchLocation, createBackend, loadSettings, persistSettings, persistLastFile, relocateImages, safeRelativePath, ios, mobile, native, type Note, type Settings } from './lib/storage';
@@ -151,7 +152,6 @@ function Workspace(props: { initialArticle?: string; startup?: Startup }) {
   const [outline, setOutline] = createSignal<OutlineHeading[]>([]);
   const [outlineCurrent, setOutlineCurrent] = createSignal<number | null>(null);
   const [outlineGutter, setOutlineGutter] = createSignal(0);
-  const outlineTitle = createMemo(() => outline().find(item => item.level === 1));
   const outlineLevel = createMemo(() => Math.min(6, ...outline().map(heading => heading.level)));
   const existingTags = createMemo(() => notes().flatMap(note => note.tags));
   let paper!: HTMLElement;
@@ -313,7 +313,7 @@ function Workspace(props: { initialArticle?: string; startup?: Startup }) {
     await storage.setPublication(path, intent);
     await reloadNotes();
     await syncPublished();
-    report(visibility === 'public' ? 'poin7s.com の公開用リポジトリに保存しました。' : '公開用リポジトリから取り下げました。過去の Git 履歴は残ります。');
+    report(visibility === 'public' ? '指定した公開用リポジトリに保存しました。' : '公開用リポジトリから取り下げました。過去の Git 履歴は残ります。');
   }
   async function toggleArticlePublication() {
     if (busy() || home() || isPaperPath(activePath())) return;
@@ -323,28 +323,36 @@ function Workspace(props: { initialArticle?: string; startup?: Startup }) {
     finally { setBusy(false); }
   }
   async function reloadActiveArticle() {
-    if (!editor || dirty || !activePath()) return;
+    if (!editor || dirty || editor.view.composing || !activePath()) return;
     const current = editor;
+    const manager = storage;
     const doc = current.view.state.doc;
     const previousPath = activePath();
-    const path = storage.resolvePath(previousPath);
-    const content = await storage.readNote(path);
-    if (current !== editor || activePath() !== previousPath || dirty || current.view.state.doc !== doc) return;
-    const resolved = storage.resolvePath(path);
+    const unchanged = () => !disposed && manager === storage && current === editor && activePath() === previousPath
+      && !dirty && !current.view.composing && current.view.state.doc === doc;
+    const path = manager.resolvePath(previousPath);
+    const content = manager instanceof FolderStorage ? await manager.readNote(path, unchanged) : await manager.readNote(path);
+    if (!unchanged()) return;
+    const resolved = manager.resolvePath(path);
     if (resolved !== previousPath) {
       setActivePath(resolved); history.renamePaths(value => storage.resolvePath(value));
       updateTitle(content ?? current.view.state.doc.toString());
     }
-    if (content !== null && storage instanceof FolderStorage) await reloadNotes(false);
-    if (content === null && current === editor && !dirty) { await goHome(); return; }
-    if (content !== null && current === editor && !dirty && current.view.state.doc.toString() !== content && toMarkdown(current.view.state.doc.toString()) !== toMarkdown(content)) {
-      const head = Math.min(current.view.state.selection.main.head, content.length);
+    if (content === null) { await goHome(); return; }
+    if (doc.toString() !== content && toMarkdown(doc.toString()) !== toMarkdown(content)) {
+      const { anchor, head } = current.view.state.selection.main;
       refreshing = true;
-      current.view.dispatch({ changes: { from: 0, to: current.view.state.doc.length, insert: content }, selection: { anchor: head } });
-      loadedVersion.text = content;
-      updateTitle(content);
-      refreshing = false;
+      try {
+        current.view.dispatch({
+          changes: { from: 0, to: doc.length, insert: content },
+          selection: { anchor: Math.min(anchor, content.length), head: Math.min(head, content.length) },
+          annotations: Transaction.addToHistory.of(false),
+        });
+        loadedVersion.text = content;
+        updateTitle(content);
+      } finally { refreshing = false; }
     }
+    if (manager instanceof FolderStorage) await reloadNotes(false);
   }
   async function flush() {
     clearTimeout(timer);
@@ -732,10 +740,10 @@ function Workspace(props: { initialArticle?: string; startup?: Startup }) {
     const manager = storage;
     await diskRefresh; await flush();
     if (storage !== manager) return;
-    await manager.refresh();
+    await manager.refresh(true);
     if (retry) await manager.retry();
     await reloadNotes(false); await reloadActiveArticle();
-    updateMetadata(manager); scheduleRescan(manager);
+    updateMetadata(manager, true); scheduleRescan(manager);
   }
   async function recoverFolderItem(id: string) {
     if (!(storage instanceof FolderStorage)) return;
@@ -748,46 +756,96 @@ function Workspace(props: { initialArticle?: string; startup?: Startup }) {
   let diskRefresh: Promise<void> | undefined;
   const [checkingFolder, setCheckingFolder] = createSignal(false);
   let rescans: ReturnType<typeof setTimeout>[] = [];
-  let indexing: FolderStorage | undefined;
-  function updateMetadata(manager: FolderStorage) {
-    if (disposed || manager !== storage || indexing === manager) return;
-    indexing = manager;
-    void manager.refreshMetadata().then(changed => {
+  let indexing: FolderStorage | undefined, checkAgain = false;
+  function updateMetadata(manager: FolderStorage, verify = false) {
+    if (disposed || manager !== storage) return;
+    if (indexing === manager) { checkAgain ||= verify; return; }
+    indexing = manager; checkAgain = false;
+    const paths = verify && home() ? visibleNotes().map(note => note.path) : [];
+    void manager.refreshMetadata(6, paths).then(changed => {
       if (changed && !disposed && storage === manager) return reloadNotes(false);
     }).catch(error => { if (storage === manager) report(String(error)); })
-      .finally(() => { if (indexing === manager) indexing = undefined; });
+      .finally(() => {
+        if (indexing !== manager) return;
+        indexing = undefined;
+        if (checkAgain) updateMetadata(manager, true);
+      });
   }
   // A Files provider often returns its previous snapshot immediately after
   // wake-up, then delivers the remote entries in subsequent enumerations.
-  function scheduleRescan(manager: FolderStorage) {
+  function scheduleRescan(manager: FolderStorage, verifyLater = false) {
     rescans.forEach(clearTimeout);
     rescans = [2500, 10000].map(ms => setTimeout(() => {
-      if (manager === storage && document.visibilityState === 'visible') void refreshFromDisk(true);
+      if (manager === storage && document.visibilityState === 'visible') {
+        void refreshFromDisk(verifyLater && ms === 10000 ? 'recheck' : 'scan');
+      }
     }, ms));
   }
-  function refreshCloud() {
+  function refreshCloud(starting = false) {
     if (!(storage instanceof FolderStorage)) return;
-    scheduleRescan(storage);
-    void refreshFromDisk(true);
+    scheduleRescan(storage, starting);
+    void refreshFromDisk(starting ? 'recheck' : 'scan');
   }
-  async function refreshFromDisk(folderOnly = false) {
+  const priority = { scan: 0, recheck: 1, all: 2, manual: 3 };
+  type Refresh = keyof typeof priority;
+  let queued: Refresh | undefined;
+  function refreshFromDisk(mode: Refresh = 'all') {
     if (disposed || !ready() || busy()) return;
+    // Foreground, focus and refresh events can arrive while the provider is
+    // still returning the snapshot from before suspension. Keep one trailing pass.
+    if (!queued || priority[mode] > priority[queued]) queued = mode;
     if (diskRefresh) return diskRefresh;
     const manager = storage;
     if (manager instanceof FolderStorage) setCheckingFolder(true);
     diskRefresh = (async () => {
-      if (!folderOnly) await flush();
-      const changed = await manager.refresh();
-      if (disposed || storage !== manager) return;
-      if (changed || !folderOnly) await reloadNotes(false);
-      if (publisher && !publishingPaused && !(manager instanceof FolderStorage)) await syncPublished().catch(() => undefined);
-      if (!folderOnly) await paperNotebook?.refresh();
-      if (!folderOnly || !isPaperPath(activePath())) await reloadActiveArticle();
-      if (manager instanceof FolderStorage) updateMetadata(manager);
-    })().catch(error => {
-      if (storage === manager && (!folderOnly || manager instanceof FolderStorage && manager.status.reconnect)) report(String(error));
-    }).finally(() => { diskRefresh = undefined; setCheckingFolder(false); });
+      while (queued && !disposed && storage === manager) {
+        const request: Refresh = queued;
+        queued = undefined;
+        try {
+          if (request === 'all' || request === 'manual') await flush();
+          if (disposed || storage !== manager) break;
+          if (request === 'manual' && !home()) {
+            // The active article can still be available while the rest of the
+            // folder is offline. Don't block this command on a full listing.
+            manager.refreshImages();
+            if (isPaperPath(activePath())) await paperNotebook?.refresh();
+            await reloadActiveArticle();
+            if (manager instanceof FolderStorage && manager.status.detail) report(manager.status.detail);
+            continue;
+          }
+          const verify = request !== 'scan';
+          let changed: boolean;
+          try {
+            changed = await manager.refresh(verify && (manager instanceof FolderStorage || request === 'manual'));
+          } catch (error) {
+            // Files can still supply an individual article while directory
+            // enumeration is unavailable. Keep the current list intact.
+            if (manager === storage && !disposed && manager instanceof FolderStorage && !manager.status.reconnect && !home()) {
+              manager.refreshImages(verify ? undefined : new Set());
+              if (!isPaperPath(activePath())) await reloadActiveArticle();
+            }
+            throw error;
+          }
+          if (disposed || storage !== manager) break;
+          if (changed || verify) await reloadNotes(false);
+          if (manager instanceof FolderStorage) updateMetadata(manager, verify);
+          if (request === 'all' && publisher && !publishingPaused && !(manager instanceof FolderStorage)) await syncPublished().catch(() => undefined);
+          if (!home() && !isPaperPath(activePath())) await reloadActiveArticle();
+          if ((request === 'all' || request === 'manual') && paperConnected()) {
+            await paperNotebook?.refresh();
+            if (isPaperPath(activePath())) await reloadActiveArticle();
+          }
+        } catch (error) {
+          if (storage !== manager || disposed) break;
+          if (request === 'manual' || request === 'all' || manager instanceof FolderStorage && manager.status.reconnect) report(String(error));
+        }
+      }
+    })().finally(() => { diskRefresh = undefined; setCheckingFolder(false); });
     return diskRefresh;
+  }
+  function reloadScreen() {
+    if (storage instanceof FolderStorage && home()) scheduleRescan(storage, true);
+    void refreshFromDisk('manual');
   }
   function scrollOutline(event: WheelEvent) {
     if (!editor || event.ctrlKey || Math.abs(event.deltaX) > Math.abs(event.deltaY)) return;
@@ -802,6 +860,7 @@ function Workspace(props: { initialArticle?: string; startup?: Startup }) {
   onMount(() => {
     let unlistenClose: (() => void) | undefined;
     let unlistenScale: (() => void) | undefined;
+    let unlistenResume: (() => void) | undefined;
     let unlistenTrackpad: (() => void) | undefined;
     let nativeTrackpadReady = false;
     let sharedTimer: ReturnType<typeof setTimeout> | undefined;
@@ -847,7 +906,7 @@ function Workspace(props: { initialArticle?: string; startup?: Startup }) {
         if (manager instanceof FolderStorage) {
           rememberFolder(manager.folder);
           if (props.startup?.manager) { scheduleRescan(manager); updateMetadata(manager); }
-          else refreshCloud();
+          else refreshCloud(true);
         } else if (publisher) void syncPublished().catch(() => undefined);
         if (paperConnected()) void paperNotebook?.refresh().then(() => reloadActiveArticle()).catch(error => report(String(error)));
         const restore = sessionStorage.getItem('pure-restore-visit');
@@ -865,6 +924,11 @@ function Workspace(props: { initialArticle?: string; startup?: Startup }) {
           if (!/\.md$/i.test(path) && !isPaperPath(path)) throw new Error('記事のパスが不正です。');
           await openNote(manager.resolvePath(path));
         } else document.title = 'pure';
+        if (native && ios) {
+          const { getCurrentWindow } = await import('@tauri-apps/api/window');
+          const unlisten = await getCurrentWindow().listen('tauri://resumed', online);
+          if (disposed) unlisten(); else unlistenResume = unlisten;
+        }
         if (native && !mobile) {
           const { getCurrentWindow } = await import('@tauri-apps/api/window');
           const win = getCurrentWindow();
@@ -890,6 +954,11 @@ function Workspace(props: { initialArticle?: string; startup?: Startup }) {
     void boot();
     let lastEscape = 0;
     const keydown = (event: KeyboardEvent) => {
+      if (!mobile && event.metaKey && !event.altKey && !event.ctrlKey && !event.shiftKey && event.key.toLowerCase() === 'r') {
+        event.preventDefault(); event.stopPropagation();
+        if (ready() && !event.repeat && !event.isComposing && !busy() && !viewerImage()) reloadScreen();
+        return;
+      }
       if (busy()) return;
       if (viewerImage()) { lastEscape = 0; return; }
       if (event.isComposing) return;
@@ -918,9 +987,10 @@ function Workspace(props: { initialArticle?: string; startup?: Startup }) {
       }
     };
     const online = () => {
-      if (storage instanceof FolderStorage) scheduleRescan(storage);
+      if (storage instanceof FolderStorage) scheduleRescan(storage, true);
       void refreshFromDisk();
     };
+    const pageShown = (event: PageTransitionEvent) => { if (event.persisted) online(); };
     const visibility = () => { if (document.visibilityState === 'visible') online(); else void flush().catch(error => report(String(error))); };
     const pagehide = () => { void flush().catch(() => undefined); };
     const swipe = new HistorySwipe();
@@ -1028,10 +1098,11 @@ function Workspace(props: { initialArticle?: string; startup?: Startup }) {
     window.addEventListener('keydown', keydown, true);
     if (!mobile) {
       onCleanup(titlePreview(paper, () => storage, path =>
-        !path || path === activePath() ? editor?.view.state.doc.toString() : undefined));
+        path === activePath() ? editor?.view.state.doc.toString() : undefined));
     }
     const removeHomeScrollbar = scrollIndicator(homeScroller, homeScroller.parentElement!);
     document.addEventListener('visibilitychange', visibility);
+    window.addEventListener('pageshow', pageShown);
     window.addEventListener('pagehide', pagehide);
     window.addEventListener('online', online);
     window.addEventListener('focus', online);
@@ -1043,7 +1114,7 @@ function Workspace(props: { initialArticle?: string; startup?: Startup }) {
       if (now - lastFullRefresh >= 59_000) {
         lastFullRefresh = now;
         void refreshFromDisk();
-      } else if (storage instanceof FolderStorage) void refreshFromDisk(true);
+      } else if (storage instanceof FolderStorage) void refreshFromDisk('scan');
     }, 30_000);
     onCleanup(() => {
       rescans.forEach(clearTimeout);
@@ -1052,8 +1123,9 @@ function Workspace(props: { initialArticle?: string; startup?: Startup }) {
       paper.removeEventListener('touchstart', touchstart, true); paper.removeEventListener('touchmove', touchmove, true); paper.removeEventListener('touchend', touchend, true); paper.removeEventListener('touchcancel', cancelTouch, true); paper.removeEventListener('click', click, true);
       paper.removeEventListener('wheel', wheel, true); paper.removeEventListener('drop', paperDrop, true); paper.removeEventListener('dragover', paperDrag);
       window.removeEventListener('keydown', keydown, true); document.removeEventListener('visibilitychange', visibility);
+      window.removeEventListener('pageshow', pageShown);
       window.removeEventListener('pagehide', pagehide); window.removeEventListener('online', online); window.removeEventListener('focus', online);
-      clearTimeout(publishTimer); removeHomeScrollbar(); unlistenStorage?.(); unlistenClose?.(); unlistenScale?.(); unlistenTrackpad?.(); clearOutline?.(); editor?.destroy();
+      clearTimeout(publishTimer); removeHomeScrollbar(); unlistenStorage?.(); unlistenClose?.(); unlistenScale?.(); unlistenTrackpad?.(); unlistenResume?.(); clearOutline?.(); editor?.destroy();
     });
   });
 
@@ -1066,7 +1138,7 @@ function Workspace(props: { initialArticle?: string; startup?: Startup }) {
       }}>
         <header class="home-heading"><h1><Show when={!homeTag()} fallback={homeTag()}><AnimatedWordmark active={home() && !palette()} /></Show></h1>
           <Show when={settings()?.external}>
-            <button type="button" class="folder-refresh" disabled={busy() || checkingFolder()} aria-label="フォルダを再読み込み" title="フォルダを再読み込み" onClick={refreshCloud}>
+            <button type="button" class="folder-refresh" disabled={busy()} aria-busy={checkingFolder()} aria-label="フォルダを再読み込み" title="フォルダを再読み込み" onClick={reloadScreen}>
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2 6.4M20 5.5V11h-5.5" /></svg>
               <span aria-live="polite">{checkingFolder() ? '確認中' : folderStatus()?.detail ? folderStatus()?.label : '更新'}</span>
             </button>
@@ -1099,7 +1171,7 @@ function Workspace(props: { initialArticle?: string; startup?: Startup }) {
     <Show when={ready() && !home() && !mobile && outline().length > 0}>
       <aside class="article-outline" onWheel={scrollOutline} style={{ '--toc-trigger-width': `${outlineGutter()}px` }}>
         <button class="outline-trigger" type="button" aria-label="目次を表示" onClick={event => event.currentTarget.parentElement?.querySelector<HTMLButtonElement>('nav button')?.focus()} />
-        <nav class="outline-panel" aria-label="記事の目次"><For each={outline()}>{heading => <button type="button" class="outline-heading" data-preview-path={heading === outlineTitle() ? activePath() : undefined} classList={{ 'is-current': heading.from === outlineCurrent() }} aria-current={heading.from === outlineCurrent() ? 'location' : undefined} style={{ '--toc-depth': String(heading.level - outlineLevel()) }} onClick={() => jumpToHeading(heading)}><Typeset text={heading.title} /></button>}</For></nav>
+        <nav class="outline-panel" aria-label="記事の目次"><For each={outline()}>{heading => <button type="button" class="outline-heading" classList={{ 'is-current': heading.from === outlineCurrent() }} aria-current={heading.from === outlineCurrent() ? 'location' : undefined} style={{ '--toc-depth': String(heading.level - outlineLevel()) }} onClick={() => jumpToHeading(heading)}><Typeset text={heading.title} /></button>}</For></nav>
       </aside>
     </Show>
     <div class="history-swipe" classList={{ 'is-visible': !!swipeHint(), 'is-forward': swipeHint()?.side === 1, 'is-unavailable': !swipeHint()?.available }} style={{ '--swipe-progress': String(swipeHint()?.progress ?? 0) }} aria-hidden="true"><span>{swipeHint()?.side === 1 ? '›' : '‹'}</span></div>
@@ -1115,8 +1187,8 @@ function Workspace(props: { initialArticle?: string; startup?: Startup }) {
           <FolderSettings current={settings()!} draft={draft()!} manager={storage} status={folderStatus()} busy={busy()}
             update={updateDraft} flush={flush} open={changeLocation} refresh={refreshFolder} recover={recoverFolderItem} />
           <fieldset disabled={busy() || !native}><legend>GitHub に公開</legend>
-            <p class="setting-description">すべての記事は初期状態で非公開です。記事の ⋯ または ⌘ L から公開を選ぶと、本文・タグ・参照画像を poin7s.com に公開します。取り下げ後も Git の過去履歴は残ります。</p>
-            <div class="connection-fields github-fields"><label>記事専用リポジトリ<input placeholder="santa-s4nt4/pure-notes" value={draft()?.githubRepository ?? ''} onInput={event => updateDraft('githubRepository', event.currentTarget.value.trim())} spellcheck={false} autocapitalize="off" /></label>
+            <p class="setting-description">すべての記事は初期状態で非公開です。記事の ⋯ または ⌘ L から公開を選ぶと、本文・タグ・参照画像を指定した GitHub リポジトリに公開します。取り下げ後も Git の過去履歴は残ります。</p>
+            <div class="connection-fields github-fields"><label>記事専用リポジトリ<input placeholder="your-account/your-notes" value={draft()?.githubRepository ?? ''} onInput={event => updateDraft('githubRepository', event.currentTarget.value.trim())} spellcheck={false} autocapitalize="off" /></label>
             <label>ブランチ<input placeholder="main" value={draft()?.githubBranch ?? 'main'} onInput={event => updateDraft('githubBranch', event.currentTarget.value.trim())} spellcheck={false} autocapitalize="off" /></label>
             <label>GitHub トークン<input type="password" value={tokenDraft()} onInput={event => setTokenDraft(event.currentTarget.value)} autocomplete="off" spellcheck={false} autocapitalize="off" placeholder="Fine-grained personal access token" /></label></div>
             <p class="setting-description">{publishStatus()}。トークンはこの端末のキーチェーンだけに保存します。Paper 文書は公開の対象になりません。</p>
@@ -1133,8 +1205,10 @@ function Workspace(props: { initialArticle?: string; startup?: Startup }) {
           <Show when={!home() && !isPaperPath(activePath())}>
             <section class="article-actions" aria-label="この記事の操作">
               <div class="article-visibility"><span>公開範囲</span><div class="visibility-control"><span class="visibility-value">{articleIsPublic() ? '公開' : '非公開'}</span><button class="publication-switch" type="button" role="switch" aria-label="この記事を公開" aria-checked={articleIsPublic()} disabled={busy()} onClick={() => void toggleArticlePublication()}><span /></button></div></div>
-              <p class="article-publish-status">{currentArticle()?.publication ? publishStatus() : '公開すると、本文と参照画像が poin7s.com に表示されます。'}</p>
-              <div class="article-menu-buttons"><button class="article-delete" type="button" disabled={busy()} onClick={() => { setArticleMenuError(''); void deleteArticle(activePath()); }}>この記事を削除</button></div>
+              <p class="article-publish-status">{currentArticle()?.publication ? publishStatus() : '公開すると、本文と参照画像が GitHub リポジトリに公開されます。'}</p>
+              <div class="article-menu-buttons">
+                <Show when={mobile && settings()?.external}><button type="button" class="article-reload" disabled={busy()} onClick={() => { closePalette(); reloadScreen(); }}>この記事を再読み込み</button></Show>
+                <button class="article-delete" type="button" disabled={busy()} onClick={() => { setArticleMenuError(''); void deleteArticle(activePath()); }}>この記事を削除</button></div>
               <Show when={articleMenuError()}><p class="settings-error" role="alert">{articleMenuError()}</p></Show>
             </section>
           </Show>

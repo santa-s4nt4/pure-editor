@@ -13,7 +13,8 @@ button:disabled { cursor: wait; opacity: 0.5; }
 .title-preview {
   position: fixed; inset: 0; margin: auto; z-index: -1; pointer-events: none;
   inline-size: min(64vw, 44rem); block-size: 60dvh; object-fit: contain;
-  opacity: 0.36;
+  opacity: 0; transition: opacity var(--motion-duration) var(--motion-easing);
+  &.is-visible { opacity: 0.36; }
 }
 .writing-surface { block-size: 100dvh; }
 .writing-surface, .home-surface { position: relative; }
@@ -286,7 +287,8 @@ button:disabled { cursor: wait; opacity: 0.5; }
 .publication-switch[aria-checked="true"] > span { transform: translate(1rem, -50%); background: var(--paper); }
 .article-publish-status { font-size: .75em; line-height: 1.7; color: var(--text-faint); margin-block: .7em; overflow-wrap: anywhere; }
 .article-menu-buttons { display: flex; justify-content: flex-end; }
-.article-delete { font-size: .82em; color: var(--text-muted); padding: .5em 0; }
+.article-reload { margin-inline-end: auto; }
+.article-reload, .article-delete { font-size: .82em; color: var(--text-muted); padding: .5em 0; }
 .article-delete:hover { color: var(--text-error); }
 .palette:has(.article-actions) .palette-results { max-block-size: min(34dvh, 22rem); }
 @media (pointer: coarse) { .publication-switch::before { content: ''; position: absolute; inset: -.65rem -.3rem; } }

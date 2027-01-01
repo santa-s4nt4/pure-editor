@@ -134,6 +134,43 @@ export function noteTitle(text: string, fallback = '無題'): string {
   return fallback;
 }
 
+type MarkdownNode = ReturnType<typeof parser.parse>['topNode'];
+
+// Use the same destination for file conversion, article display and hover.
+// A quoted title belongs to the image but is never part of its filename.
+function imageDestination(text: string, node: MarkdownNode) {
+  const url = node.getChild('URL');
+  if (url) {
+    const raw = text.slice(url.from, url.to);
+    const path = raw.startsWith('<') && raw.endsWith('>') ? raw.slice(1, -1) : raw;
+    return { from: url.from, to: url.to, path, end: node.to };
+  }
+  // Earlier pure versions emitted unbracketed spaces. In that case Lezer
+  // recognizes only ![alt]. Allow the legacy WebP destination on this line.
+  const legacy = /^(\([ \t]*)((?:[^()<>\r\n"]|\([^()\r\n]*\))+?\.webp)(?:[ \t]+(?:"[^"\r\n]*"|'[^'\r\n]*'|\([^()\r\n]*\)))?[ \t]*\)/i.exec(text.slice(node.to));
+  if (!legacy || !legacy[2].includes(' ')) return null;
+  const from = node.to + legacy[1].length;
+  return { from, to: from + legacy[2].length, path: legacy[2], end: node.to + legacy[0].length };
+}
+
+/** Decode a Markdown URL once, keeping literal percent signs in filenames. */
+export function decodeImageDestination(source: string) {
+  if (/%(?:2f|5c)/i.test(source)) return null;
+  const raw = source.replace(/\\([()])/g, '$1');
+  try {
+    const path = decodeURIComponent(raw.replace(/%(?![0-9a-f]{2})/gi, '%25'));
+    if (/[\\:\u0000-\u001f\u007f]/.test(path)) return null;
+    const parts = raw.split('/');
+    if (path.split('/').some((part, i) => (part === '..' || part === '.') && part !== parts[i])) return null;
+    return path;
+  } catch { return null; }
+}
+
+export function localImagePath(source: string) {
+  const path = decodeImageDestination(source)?.replace(/^\.\//, '');
+  return path && /^assets\/(?!\.)[^/]+\.webp$/i.test(path) ? path : null;
+}
+
 /** 保存先に応じて画像の URL だけを書き換える。コードは変更しない。 */
 export function mapImagePaths(text: string, map: (path: string) => string): string {
   if (!text.includes('![')) return text;
@@ -142,12 +179,10 @@ export function mapImagePaths(text: string, map: (path: string) => string): stri
   tree.iterate({ enter(node) {
     if (literalNodes.has(node.name)) return false;
     if (node.name === 'Image') {
-      const source = text.slice(node.from, node.to);
-      const match = /^(.*\]\()(<[^>]+>|[^\s]+)(\))$/.exec(source);
-      if (match) {
-        const path = match[2].replace(/^<|>$/g, '');
-        const next = map(path);
-        if (next !== path) edits.push({ from: node.from, to: node.to, text: `${match[1]}${next}${match[3]}` });
+      const url = imageDestination(text, node.node);
+      if (url) {
+        const next = map(url.path);
+        if (next !== url.path) edits.push({ from: url.from, to: url.to, text: /\s/.test(next) ? '<' + next + '>' : next });
       }
       return false;
     }
@@ -178,6 +213,23 @@ export function videoEmbed(value: string) {
   return null;
 }
 
+function imageAt(text: string, node: MarkdownNode) {
+  const destination = imageDestination(text, node);
+  if (!destination) return null;
+  const path = localImagePath(destination.path);
+  if (!path) return null;
+  const closingMark = node.getChildren('LinkMark')[1];
+  if (!closingMark) return null;
+  const alt = text.slice(node.from + 2, closingMark.from).replace(/\\([\[\]\\])/g, '$1');
+  return { path, alt, length: destination.end - node.from };
+}
+
+export function localImage(source: string) {
+  if (!source.startsWith('![')) return null;
+  const image = parser.parse(source).topNode.firstChild?.firstChild;
+  return image?.name === 'Image' && image.from === 0 ? imageAt(source, image) : null;
+}
+
 /** 本文の順で探す。コードや画像の代替テキストに書かれた URL は対象外。 */
 export function firstPreviewMedia(text: string) {
   if (!/!\[|https?:\/\//i.test(text)) return null;
@@ -190,8 +242,8 @@ export function firstPreviewMedia(text: string) {
       if (literalNodes.has(node.name) || node.name === 'LinkReference') continue candidates;
       if (node.name === 'Image') {
         if (node.from !== at) continue candidates;
-        const image = /^!\[(?:\\.|[^\]\\\n])*\]\(<?(?:\.\/)?(assets\/[^/\n]+?\.webp)>?(?:\s+"[^"\n]*")?\)/i.exec(text.slice(at));
-        if (image) return { provider: 'local' as const, path: image[1] };
+        const image = imageAt(text, node.node);
+        if (image) return { provider: 'local' as const, path: image.path };
         continue candidates;
       }
       if (node.name === 'Link') {

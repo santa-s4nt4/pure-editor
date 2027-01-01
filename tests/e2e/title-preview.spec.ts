@@ -39,6 +39,7 @@ async function seed(page: Page) {
 async function checkPreview(page: Page) {
   const preview = page.locator('.title-preview');
   await expect(preview).toBeVisible();
+  await expect(preview).toHaveCSS('opacity', '0.36');
   await expect(preview).toHaveCSS('pointer-events', 'none');
   await expect(preview).toHaveCSS('z-index', '-1');
   await expect.poll(() => preview.evaluate(element => {
@@ -47,7 +48,7 @@ async function checkPreview(page: Page) {
   })).toBeLessThan(1);
 }
 
-test('一覧、タグ、パレット、本文のタイトルで最初の画像が文字の背面に出る', async ({ page, isMobile }) => {
+test('一覧、タグ、パレットの背面にプレビューを表示し、本文と目次では表示しない', async ({ page, isMobile }) => {
   test.skip(isMobile, 'hover 操作');
   await seed(page);
   const preview = page.locator('.title-preview');
@@ -68,9 +69,42 @@ test('一覧、タグ、パレット、本文のタイトルで最初の画像�
   await page.locator('.option-name').filter({ hasText: /^写真$/ }).click();
   await expect(preview).toHaveCount(0);
   await page.locator('.cm-article-title .cm-heading-1').first().hover();
+  await page.waitForTimeout(250); // Wait beyond the hover delay for both non-preview targets.
+  await expect(preview).toHaveCount(0);
+  await page.locator('.outline-trigger').hover({ position: { x: 2, y: 15 } });
+  await page.locator('.outline-heading').filter({ hasText: '写真' }).hover();
+  await page.waitForTimeout(250);
+  await expect(preview).toHaveCount(0);
+});
+
+test('一覧の画像がフェードイン・アウトし、視差効果を減らす設定では即時に切り替わる', async ({ page, isMobile }) => {
+  test.skip(isMobile, 'hover 操作');
+  await page.emulateMedia({ reducedMotion: 'no-preference' });
+  await seed(page);
+  await page.evaluate(() => {
+    document.addEventListener('transitionrun', event => {
+      const image = event.target;
+      if (event.propertyName === 'opacity' && image instanceof HTMLImageElement && image.matches('.title-preview')) {
+        document.body.dataset.previewFade = image.classList.contains('is-visible') ? 'in' : 'out';
+      }
+    });
+  });
+  const title = page.getByRole('button', { name: '写真', exact: true });
+  const preview = page.locator('.title-preview');
+  await title.hover();
   await checkPreview(page);
+  await expect(page.locator('body')).toHaveAttribute('data-preview-fade', 'in');
+  await page.mouse.move(10, 10);
+  await expect(page.locator('body')).toHaveAttribute('data-preview-fade', 'out');
+  await expect(preview).toHaveCount(0);
+
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await title.hover();
+  await checkPreview(page);
+  await expect(preview).toHaveCSS('transition-duration', '0s');
   await page.mouse.move(10, 10);
   await expect(preview).toHaveCount(0);
+  await expect(page.locator('body')).toHaveAttribute('data-preview-fade', 'out');
 });
 
 test('動画のサムネイルだけを出し、遅れた Vimeo 応答で別記事の表示を上書きしない', async ({ page, isMobile }) => {

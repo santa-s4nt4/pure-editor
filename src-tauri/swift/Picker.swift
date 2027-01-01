@@ -20,13 +20,30 @@ private func bookmarkFile(_ id: String, create: Bool = false) throws -> URL {
     return directory.appendingPathComponent(id, isDirectory: false)
 }
 
-func resolve(_ id: String) throws -> URL {
+private let bookmarkLock = NSLock()
+
+// A remounted provider may resolve a bookmark to the correct item but
+// recommend recreating its token. Never overwrite a more recent picker grant.
+func storeBookmark(_ url: URL, id: String, replacing previous: Data? = nil) throws {
+    let bookmark = try url.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil)
+    let file = try bookmarkFile(id, create: previous == nil)
+    bookmarkLock.lock()
+    defer { bookmarkLock.unlock() }
+    if let previous, try Data(contentsOf: file) != previous { return }
+    try bookmark.write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+}
+
+func resolve(_ id: String) throws -> (url: URL, stale: Data?) {
     do {
         let data = try Data(contentsOf: bookmarkFile(id))
         var stale = false
-        let url = try URL(resolvingBookmarkData: data, bookmarkDataIsStale: &stale)
-        guard url.isFileURL, !stale else { throw FolderError.reconnect }
-        return url
+        // perform() explicitly starts and balances the scope on every request.
+        let url = try URL(resolvingBookmarkData: data, options: [.withoutUI, .withoutImplicitStartAccessing],
+                          bookmarkDataIsStale: &stale)
+        guard url.isFileURL else { throw FolderError.reconnect }
+        return (url, stale ? data : nil)
+    } catch where isTransient(error) {
+        throw FolderError.download
     } catch {
         throw FolderError.reconnect
     }
@@ -39,7 +56,7 @@ private func remember(_ url: URL) throws -> [String: String] {
     var error: NSError?
     NSFileCoordinator().coordinate(readingItemAt: url, options: .immediatelyAvailableMetadataOnly, error: &error) { selected in
         selection = Result {
-            let kind = try selected.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            let kind = try selected.promisedItemResourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
             guard kind.isDirectory == true, kind.isSymbolicLink != true else { throw FolderError.invalid }
             // The app's local storage is not an external sync destination.
             // Providers can mirror remote items on the same local volume.
@@ -48,8 +65,7 @@ private func remember(_ url: URL) throws -> [String: String] {
                 else { throw FolderError.local }
             let key = selected.standardizedFileURL.path.precomposedStringWithCanonicalMapping
             let id = "ios-" + digest(Data(key.utf8))
-            let bookmark = try selected.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil)
-            try bookmark.write(to: bookmarkFile(id, create: true), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            try storeBookmark(selected, id: id)
             return ["id": id, "name": selected.lastPathComponent]
         }
     }

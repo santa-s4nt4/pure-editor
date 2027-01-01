@@ -19,7 +19,7 @@ test('既存記事は非公開で、公開設定のある記事だけを絞り�
   await page.evaluate(async () => {
     const db = await new Promise<IDBDatabase>((resolve, reject) => { const request = indexedDB.open('pure-notes'); request.onsuccess = () => resolve(request.result); request.onerror = () => reject(request.error); });
     const encode = (text: string) => new TextEncoder().encode(text);
-    const publication = { repository: 'santa-s4nt4/pure-notes', branch: 'main', visibility: 'public', revision: '11111111-1111-4111-8111-111111111111', parent: null };
+    const publication = { repository: 'your-account/your-notes', branch: 'main', visibility: 'public', revision: '11111111-1111-4111-8111-111111111111', parent: null };
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction('files', 'readwrite'); const store = tx.objectStore('files');
       store.put({ path: '公開確認--11111111111111111111111111111111.md', bytes: encode(`<!-- pure:publication ${JSON.stringify(publication)} -->\n\n# 公開確認\n\n[確認タグ]`), updatedAt: Date.now() });
@@ -81,6 +81,7 @@ test('GitHubの入力欄は縦に分かれ、ラベルと入力領域が重な�
   else await page.keyboard.press('Meta+,');
   const fields = page.locator('.github-fields');
   await fields.scrollIntoViewIfNeeded();
+  await expect(fields.getByLabel('記事専用リポジトリ')).toHaveAttribute('placeholder', 'your-account/your-notes');
   const geometry = await fields.evaluate(element => {
     return [...element.querySelectorAll('label')].map(label => {
       const input = label.querySelector('input')!; const labelBox = label.getBoundingClientRect(); const inputBox = input.getBoundingClientRect();

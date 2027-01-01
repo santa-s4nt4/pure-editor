@@ -59,6 +59,7 @@ jobs:
           tar -xzf "$RUNNER_TEMP/$ARCHIVE" -C "$RUNNER_TEMP" actionlint
           "$RUNNER_TEMP/actionlint" -shellcheck=
           bash -n scripts/ci/build-native.sh
+          bash -n scripts/ci/test-ios-webview.sh
           bash -n scripts/ci/publish-release.sh
           bash -n scripts/install-latest-macos.sh
       - run: npm ci
@@ -96,9 +97,36 @@ jobs:
       platform: ios
       runner: ${{ inputs.runner || 'macos-15-intel' }}
 
+  ios-smoke:
+    name: Check refresh in iPhone WKWebView
+    needs: verify
+    if: ${{ !inputs.platform || inputs.platform == 'both' || inputs.platform == 'ios' }}
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.12.0'
+          cache: npm
+      - run: npm ci
+      - uses: actions/download-artifact@v4
+        with:
+          name: frontend
+          path: dist/
+      - run: python3 scripts/ci/artifacts.py verify-frontend
+      - name: Test late images, resume and manual refresh
+        shell: bash
+        run: |
+          node_modules/.bin/esbuild tests/ios/smoke.ts --bundle --format=iife --target=safari17 --outfile="$RUNNER_TEMP/fixture.js"
+          if ! bash scripts/ci/test-ios-webview.sh "$RUNNER_TEMP/fixture.js" 2>&1 | tee "$RUNNER_TEMP/smoke.log"; then
+            echo "::error::$(tail -12 "$RUNNER_TEMP/smoke.log" | tr '\n' ' ')"
+            exit 1
+          fi
+
   publish:
     name: Summarize and publish verified pair (Linux)
-    needs: [verify, macos, ios]
+    needs: [verify, macos, ios, ios-smoke]
     if: ${{ always() && !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -112,6 +140,7 @@ jobs:
         env:
           VERIFY_RESULT: ${{ needs.verify.result }}
           MACOS_RESULT: ${{ needs.macos.result }}
+          SMOKE_RESULT: ${{ needs.ios-smoke.result }}
           IOS_RESULT: ${{ needs.ios.result }}
         run: |
           {
@@ -119,18 +148,19 @@ jobs:
             echo "Frontend / tests: $VERIFY_RESULT"
             echo "macOS: $MACOS_RESULT"
             echo "iOS: $IOS_RESULT"
+            echo "iPhone WKWebView: $SMOKE_RESULT"
             echo 'Native builds that succeeded remain in this run’s Artifacts for 7 days.'
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/checkout@v4
-        if: ${{ needs.macos.result == 'success' && needs.ios.result == 'success' }}
+        if: ${{ needs.macos.result == 'success' && needs.ios.result == 'success' && needs.ios-smoke.result == 'success' }}
       - uses: actions/download-artifact@v4
-        if: ${{ needs.macos.result == 'success' && needs.ios.result == 'success' }}
+        if: ${{ needs.macos.result == 'success' && needs.ios.result == 'success' && needs.ios-smoke.result == 'success' }}
         with:
           pattern: native-*
           merge-multiple: true
           path: release/
       - name: Publish and verify v${{ needs.verify.outputs.version }}
-        if: ${{ needs.macos.result == 'success' && needs.ios.result == 'success' }}
+        if: ${{ needs.macos.result == 'success' && needs.ios.result == 'success' && needs.ios-smoke.result == 'success' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: bash scripts/ci/publish-release.sh

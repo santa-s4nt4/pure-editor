@@ -339,6 +339,53 @@ mod tests {
     }
 
     #[test]
+    fn image_and_parent_placeholders_are_not_confirmed_missing() {
+        let f = Fixture::new();
+        fs::write(f.root().join("item.md"), b"abc").unwrap();
+        let path = "assets/photo.webp";
+        assert_eq!(f.io("read", path, "", "").unwrap(), Value::Null);
+        for temporary in [".assets.icloud", "assets/.photo.webp.icloud"] {
+            let placeholder = f.root().join(temporary);
+            fs::create_dir_all(placeholder.parent().unwrap()).unwrap();
+            fs::write(&placeholder, b"xyz").unwrap();
+            let scan = f.io("refresh", "", "", "").unwrap();
+            assert_eq!(scan["partial"], true);
+            assert_eq!(scan["files"].as_array().unwrap().len(), 1);
+            assert_eq!(scan["files"][0]["path"], "item.md");
+            assert!(f.io("list", "", "", "").is_err());
+            assert!(f
+                .io("read", path, "", "")
+                .unwrap_err()
+                .contains("PURE_DOWNLOAD"));
+            assert!(f.io("write", path, "YWJj", "absent").is_err());
+            assert!(!f.root().join(path).exists());
+            assert_eq!(fs::read(&placeholder).unwrap(), b"xyz");
+            fs::remove_file(placeholder).unwrap();
+        }
+        fs::write(f.root().join(path), b"xyz").unwrap();
+        assert_eq!(f.io("refresh", "", "", "").unwrap()["partial"], false);
+        assert_eq!(f.io("read", path, "", "").unwrap(), "eHl6");
+    }
+
+    #[test]
+    fn renamed_note_has_a_confirmed_old_path_miss_and_readable_new_name() {
+        let f = Fixture::new();
+        let previous = "原稿/前の記事.md";
+        let next = "完成/写真 #1 100%.md";
+        f.io("write", previous, "YWJj", "absent").unwrap();
+        fs::create_dir(f.root().join("完成")).unwrap();
+        fs::rename(f.root().join(previous), f.root().join(next)).unwrap();
+        assert_eq!(f.io("read", previous, "", "").unwrap(), Value::Null);
+        fs::remove_dir(f.root().join("原稿")).unwrap();
+        assert_eq!(f.io("read", previous, "", "").unwrap(), Value::Null);
+        let scan = f.io("refresh", "", "", "").unwrap();
+        assert_eq!(scan["partial"], false);
+        assert_eq!(scan["files"].as_array().unwrap().len(), 1);
+        assert_eq!(scan["files"][0]["path"], next);
+        assert_eq!(f.io("read", next, "", "").unwrap(), "YWJj");
+    }
+
+    #[test]
     fn reconnect_required_if_another_directory_takes_the_same_path() {
         let f = Fixture::new();
         let identity = f.io("identity", "", "", "").unwrap();

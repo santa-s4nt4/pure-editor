@@ -497,8 +497,11 @@ export class StorageManager {
     }
     return changed;
   }
-  async refresh() {
-    const changed = await this.exclusive(() => this.scanFiles());
+  async refresh(verify = false) {
+    const changed = await this.exclusive(() => {
+      if (verify) this.diskVersions.clear();
+      return this.scanFiles();
+    });
     if (changed) this.emit({ type: 'files' });
     return changed;
   }
@@ -772,7 +775,16 @@ export class StorageManager {
     return path;
   }
   previewNote(path: string) { return this.readNote(path); }
-  onImageRefresh?(listener: (changed: ReadonlySet<string>) => void): () => void;
+  private readonly imageListeners = new Set<(changed?: ReadonlySet<string>) => void>();
+  onImageRefresh(listener: (changed?: ReadonlySet<string>) => void) {
+    this.imageListeners.add(listener);
+    return () => { this.imageListeners.delete(listener); };
+  }
+  // No paths means explicitly revalidate every mounted image, including
+  // providers that preserve the timestamp and size across a replacement.
+  refreshImages(changed?: ReadonlySet<string>) {
+    for (const listener of this.imageListeners) listener(changed);
+  }
   async imageUrl(path: string, _reload = false): Promise<string> {
     if (!/^assets\/[^/]+\.webp$/i.test(safeRelativePath(path))) throw new Error('画像パスが不正です。');
     const bytes = await this.backend.read(path);

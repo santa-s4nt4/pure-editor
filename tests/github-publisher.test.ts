@@ -14,7 +14,7 @@ class Files implements LocalBackend {
 }
 class Repository extends GitHubRepository {
   index = emptyPublicIndex(); files = new Map<string, Uint8Array>(); commits: string[][] = []; beforeCommit: (() => Promise<void>) | undefined;
-  constructor() { super('santa-s4nt4/pure-notes', 'main', 'test'); }
+  constructor() { super('your-account/your-notes', 'main', 'test'); }
   async snapshot() { return { head: String(this.commits.length), tree: 'tree', files: new Map([...this.files.keys()].map(path => [path, 'blob'])), index: structuredClone(this.index) }; }
   async commit(snapshot: Awaited<ReturnType<GitHubRepository['snapshot']>>, changes: Parameters<GitHubRepository['commit']>[1], _message: string, stillCurrent: () => Promise<boolean>) {
     await this.beforeCommit?.(); this.beforeCommit = undefined;
