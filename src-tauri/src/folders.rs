@@ -88,7 +88,7 @@ pub async fn folder_io(
     blocking(move || {
         if !matches!(
             operation.as_str(),
-            "identity" | "list" | "read" | "write" | "remove"
+            "identity" | "list" | "refresh" | "read" | "write" | "remove"
         ) {
             return Err(INVALID.into());
         }
@@ -216,6 +216,72 @@ mod tests {
     }
 
     #[test]
+    fn refresh_sees_replacements_with_same_mtime_and_new_nested_assets() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let f = Fixture::new();
+        let sub = f.root().join("Notes");
+        fs::create_dir(&sub).unwrap();
+        fs::create_dir(f.root().join("assets")).unwrap();
+        let note = sub.join("item.md");
+        let edit = |content: &[u8]| {
+            fs::write(&note, content).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&note)
+                .unwrap()
+                .set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+                .unwrap();
+        };
+        edit(b"abc");
+        let first = f.io("refresh", "", "", "").unwrap();
+        assert_eq!(first["partial"], false);
+        assert_eq!(first["files"], f.io("list", "", "", "").unwrap());
+        let before = &first["files"][0];
+        assert_eq!(before["path"], "Notes/item.md");
+        thread::sleep(Duration::from_millis(10));
+        edit(b"def");
+        fs::write(f.root().join("assets/new.webp"), b"abc").unwrap();
+        let second = f.io("refresh", "", "", "").unwrap();
+        let files = second["files"].as_array().unwrap();
+        let after = files.iter().find(|v| v["path"] == before["path"]).unwrap();
+        assert_eq!(before["updatedAt"], after["updatedAt"]);
+        assert_ne!(before["stamp"], after["stamp"]);
+        assert!(files.iter().any(|v| v["path"] == "assets/new.webp"));
+        assert_eq!(f.io("read", "Notes/item.md", "", "").unwrap(), "ZGVm");
+        assert_eq!(f.io("read", "assets/new.webp", "", "").unwrap(), "YWJj");
+    }
+
+    #[test]
+    fn refresh_can_recover_from_an_inaccessible_subfolder_but_list_stays_strict() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let f = Fixture::new();
+        let assets = f.root().join("assets");
+        fs::create_dir(&assets).unwrap();
+        fs::write(assets.join("item.webp"), b"xyz").unwrap();
+        fs::write(f.root().join("item.md"), b"abc").unwrap();
+        let permissions = fs::metadata(&assets).unwrap().permissions();
+        fs::set_permissions(&assets, fs::Permissions::from_mode(0)).unwrap();
+        let denied = fs::read_dir(&assets).is_err();
+        let refresh = f.io("refresh", "", "", "");
+        let strict = f.io("list", "", "", "");
+        fs::set_permissions(&assets, permissions).unwrap();
+        // A privileged test runner can still read a mode-000 directory.
+        if denied {
+            let partial = refresh.unwrap();
+            assert_eq!(partial["partial"], true);
+            assert_eq!(partial["files"].as_array().unwrap().len(), 1);
+            assert_eq!(partial["files"][0]["path"], "item.md");
+            assert!(strict.is_err());
+        }
+        let complete = f.io("refresh", "", "", "").unwrap();
+        assert_eq!(complete["partial"], false);
+        assert_eq!(complete["files"].as_array().unwrap().len(), 2);
+        assert_eq!(f.io("read", "assets/item.webp", "", "").unwrap(), "eHl6");
+    }
+
+    #[test]
     fn creation_compare_update_remove_and_restore() {
         let f = Fixture::new();
         for path in ["a/b.md", "assets/a.webp"] {
@@ -254,10 +320,22 @@ mod tests {
         }
         assert_eq!(fs::read(f.root().join("existing.md")).unwrap(), b"abc");
         fs::write(f.root().join(".offline.md.icloud"), b"placeholder").unwrap();
-        assert!(f.io("read", "offline.md", "", "").is_err());
+        assert!(f
+            .io("read", "offline.md", "", "")
+            .unwrap_err()
+            .contains("PURE_DOWNLOAD"));
         assert!(f.io("write", "offline.md", "QQ==", "absent").is_err());
         assert!(!f.root().join("offline.md").exists());
         assert_eq!(fs::read_dir(f.root()).unwrap().count(), 2);
+        fs::rename(
+            f.root().join(".offline.md.icloud"),
+            f.root().join("offline.md"),
+        )
+        .unwrap();
+        assert_eq!(
+            f.io("read", "offline.md", "", "").unwrap(),
+            "cGxhY2Vob2xkZXI="
+        );
     }
 
     #[test]
@@ -284,6 +362,7 @@ mod tests {
         assert_ne!(f.io("identity", "", "", "").unwrap(), identity);
         for (op, path, expected) in [
             ("list", "", ""),
+            ("refresh", "", ""),
             ("read", "item.md", ""),
             ("write", "item.md", ABC),
             ("write", "assets/new.webp", "absent"),

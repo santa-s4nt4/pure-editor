@@ -4,17 +4,19 @@ import UIKit
 import UniformTypeIdentifiers
 
 // Only a digest crosses the webview boundary. Keep access grants on this device.
-private func bookmarkFile(_ id: String) throws -> URL {
+private func bookmarkFile(_ id: String, create: Bool = false) throws -> URL {
     guard id.utf8.count == 68, id.hasPrefix("ios-"),
           id.utf8.dropFirst(4).allSatisfy({ (48...57).contains($0) || (97...102).contains($0) })
         else { throw FolderError.invalid }
     let manager = FileManager.default
-    let support = try manager.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+    let support = try manager.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: create)
     var directory = support.appendingPathComponent("pure-folder-bookmarks", isDirectory: true)
-    try manager.createDirectory(at: directory, withIntermediateDirectories: true)
-    var flags = URLResourceValues()
-    flags.isExcludedFromBackup = true
-    try directory.setResourceValues(flags)
+    if create {
+        try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+        var flags = URLResourceValues()
+        flags.isExcludedFromBackup = true
+        try directory.setResourceValues(flags)
+    }
     return directory.appendingPathComponent(id, isDirectory: false)
 }
 
@@ -39,10 +41,15 @@ private func remember(_ url: URL) throws -> [String: String] {
         selection = Result {
             let kind = try selected.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
             guard kind.isDirectory == true, kind.isSymbolicLink != true else { throw FolderError.invalid }
+            // The app's local storage is not an external sync destination.
+            // Providers can mirror remote items on the same local volume.
+            let home = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true).resolvingSymlinksInPath()
+            guard !selected.resolvingSymlinksInPath().pathComponents.starts(with: home.pathComponents)
+                else { throw FolderError.local }
             let key = selected.standardizedFileURL.path.precomposedStringWithCanonicalMapping
             let id = "ios-" + digest(Data(key.utf8))
             let bookmark = try selected.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil)
-            try bookmark.write(to: bookmarkFile(id), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            try bookmark.write(to: bookmarkFile(id, create: true), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
             return ["id": id, "name": selected.lastPathComponent]
         }
     }

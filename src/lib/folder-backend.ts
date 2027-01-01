@@ -52,6 +52,7 @@ export async function exportFile(path: string, bytes: Uint8Array) {
 }
 
 export interface CheckedBackend extends LocalBackend {
+  scan?(): Promise<{ files: LocalFile[]; partial: boolean }>;
   writeChecked(path: string, bytes: Uint8Array, expected: string): Promise<void>;
   removeChecked(path: string, expected: string): Promise<void>;
 }
@@ -65,6 +66,14 @@ export class FolderBackend implements CheckedBackend {
   async list() {
     const rows = await invoke<LocalFile[]>('folder_io', { root: this.root, identity: this.identity, operation: 'list', path: '' });
     return rows.map(row => ({ ...row, path: folderPath(row.path) }));
+  }
+  async scan() {
+    // A provider can deliver only some entries while it downloads a directory.
+    // Copy and rename still use the strict listing and must fail on omissions.
+    const result = await invoke<{ files: LocalFile[]; partial: boolean }>('folder_io', {
+      root: this.root, identity: this.identity, operation: 'refresh', path: '',
+    });
+    return { files: result.files.map(row => ({ ...row, path: folderPath(row.path) })), partial: result.partial };
   }
   async read(path: string) {
     const encoded = await invoke<string | null>('folder_io', { root: this.root, identity: this.identity, operation: 'read', path: folderPath(path) });

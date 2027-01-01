@@ -248,3 +248,67 @@ describe('外部フォルダと端末内の保護領域', () => {
     expect(() => folderPath(path)).toThrow();
   });
 });
+
+describe('ファイルプロバイダの遅延と再取得', () => {
+  it('部分的な列挙は繰り返しても削除にせず、取得済みの更新だけを表示する', async () => {
+    const shared = new Memory({ '旧.md': '# 旧' });
+    const manager = build(shared);
+    await manager.initialize(true);
+    await manager.readNote('旧.md');
+    shared.files.delete('旧.md');
+    const scan = vi.fn(async () => ({ files: [{ path: '追加.md', updatedAt: 4 }], partial: true }));
+    Object.assign(shared, { scan });
+    await manager.refresh(); await manager.refresh();
+    expect((await manager.listNotes(false)).map(note => note.title)).toEqual(['追加', '旧']);
+    expect(manager.status).toMatchObject({ conflicts: 0, reconnect: false, records: [] });
+    expect(manager.status.detail).toContain('取得待ち');
+    expect(shared.read).toHaveBeenCalledTimes(1);
+  });
+
+  it('プレビューによって編集開始時点の内容や一覧の更新待ち状態を上書きしない', async () => {
+    const shared = new Memory({ '記事.md': '# 旧' });
+    const manager = build(shared);
+    await manager.initialize(true);
+    await manager.readNote('記事.md');
+    const baseline = manager.baseline('記事.md');
+    shared.files.set('記事.md', encode('# 新\n\n[更新]'));
+    shared.list.mockResolvedValue([{ path: '記事.md', updatedAt: 3, stamp: 'different' }]);
+    await manager.refresh();
+    await expect(manager.previewNote('記事.md')).resolves.toContain('# 新');
+    expect(manager.baseline('記事.md')).toEqual(baseline);
+    expect(await manager.refreshMetadata()).toBe(true);
+    expect(await manager.listNotes(false)).toMatchObject([{ title: '新', tags: ['更新'] }]);
+    expect(await manager.refresh()).toBe(false);
+    expect(await manager.refreshMetadata()).toBe(false);
+    await manager.saveNote('記事.md', '変更', '# 旧');
+    expect(manager.status.conflicts).toBe(1);
+  });
+
+  it('画像取得中も本文を読め、同じ画像は1回の取得で独立した URL を返す', async () => {
+    const shared = new Memory({ '記事.md': '# 写真', 'assets/写真.webp': 'webp' });
+    const manager = build(shared);
+    await manager.initialize(true);
+    let finish!: (bytes: Uint8Array) => void;
+    shared.read.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const first = manager.imageUrl('assets/写真.webp'), second = manager.imageUrl('assets/写真.webp');
+    expect(await manager.readNote('記事.md')).toBe('# 写真');
+    finish(encode('webp'));
+    const urls = await Promise.all([first, second]);
+    expect(new Set(urls).size).toBe(2);
+    const cached = await manager.imageUrl('assets/写真.webp');
+    expect(shared.read.mock.calls).toEqual([['assets/写真.webp'], ['記事.md']]);
+    for (const url of [...urls, cached]) URL.revokeObjectURL(url);
+  });
+
+  it('ダウンロード待ちの画像は失敗を記憶せず、再接続なしで再試行する', async () => {
+    const shared = new Memory({ 'assets/絵.webp': 'downloaded' });
+    const manager = build(shared);
+    await manager.initialize(true);
+    shared.read.mockRejectedValueOnce(new Error('PURE_DOWNLOAD'));
+    await expect(manager.imageUrl('assets/絵.webp')).rejects.toThrow('PURE_DOWNLOAD');
+    expect(manager.status.reconnect).toBe(false);
+    const url = await manager.imageUrl('assets/絵.webp');
+    URL.revokeObjectURL(url);
+    expect(shared.read).toHaveBeenCalledTimes(2);
+  });
+});

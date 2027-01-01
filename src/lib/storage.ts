@@ -114,7 +114,7 @@ class NativeBackend implements LocalBackend {
     catch (error) { await fs.remove(temporary).catch(() => undefined); throw error; }
   }
   async remove(path: string) { const full = this.full(path); if (await fs.exists(full)) await fs.remove(full); }
-  async list() {
+  async filePaths(includeImages = true) {
     const paths: { path: string; full: string }[] = [];
     const walk = async (directory: string, relative: string) => {
       for (const entry of await fs.readDir(directory)) {
@@ -126,11 +126,16 @@ class NativeBackend implements LocalBackend {
       }
     };
     await walk(this.root, '');
+    if (!includeImages) return paths;
     for (const entry of await fs.readDir(this.images)) {
       if (entry.isFile && !entry.name.startsWith('.') && !entry.isSymlink && /\.webp$/i.test(entry.name)) {
         paths.push({ path: `assets/${entry.name}`, full: `${this.images.replace(/\/$/, '')}/${entry.name}` });
       }
     }
+    return paths;
+  }
+  async list() {
+    const paths = await this.filePaths();
     const result: LocalFile[] = [];
     for (let i = 0; i < paths.length; i += 32) {
       result.push(...await Promise.all(paths.slice(i, i + 32).map(async ({ path, full }) => {
@@ -301,6 +306,16 @@ export async function createBackend(settings: Settings): Promise<LocalBackend> {
   const images = settings.imagesFolder || await join(settings.folder, 'assets');
   await fs.mkdir(images, { recursive: true });
   return new NativeBackend(settings.folder, images);
+}
+
+// Expose only the original file bytes for explicit export. Never initialize,
+// index or create directories in a former iPhone workspace.
+export async function legacyPhoneFiles(settings: Settings) {
+  if (!native || !ios || !settings.external || !(await fs.exists(settings.folder))) return [];
+  const images = settings.imagesFolder || await join(settings.folder, 'assets');
+  const backend = new NativeBackend(settings.folder, images);
+  const files = await backend.filePaths(await fs.exists(images));
+  return files.map(({ path }) => ({ path, read: () => backend.readOriginal(path) }));
 }
 
 export async function relocateImages(previous: Settings, next: Settings) {
@@ -756,7 +771,9 @@ export class StorageManager {
     await this.saveBytes(path, bytes);
     return path;
   }
-  async imageUrl(path: string): Promise<string> {
+  previewNote(path: string) { return this.readNote(path); }
+  onImageRefresh?(listener: (changed: ReadonlySet<string>) => void): () => void;
+  async imageUrl(path: string, _reload = false): Promise<string> {
     if (!/^assets\/[^/]+\.webp$/i.test(safeRelativePath(path))) throw new Error('画像パスが不正です。');
     const bytes = await this.backend.read(path);
     if (!bytes) throw new Error('画像が見つかりません。');

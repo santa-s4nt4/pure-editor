@@ -18,6 +18,7 @@ import { scrollIndicator } from './scrollbar';
 import { dataImageBlob } from './image-data';
 import { codeLanguage } from './code-languages';
 import { codeLines, codeTokens, CopyCode, decorateCodeLine } from './code-blocks';
+import { japaneseTypesetting } from './typesetting';
 
 export interface EditorOptions {
   parent: HTMLElement;
@@ -104,10 +105,10 @@ class VideoWidget extends WidgetType {
   ignoreEvent() { return true; }
 }
 
+// A widget can leave the viewport and be mounted again. Each DOM instance owns
+// its downloads and subscriptions, even when CodeMirror reuses the decoration.
+const imageCleanups = new WeakMap<HTMLElement, () => void>();
 class ImageWidget extends WidgetType {
-  private objectUrl = '';
-  private disposed = false;
-  private observer?: ResizeObserver;
   constructor(readonly path: string, readonly alt: string, readonly storage: StorageManager, readonly prefix = '', readonly sourceVisible = false) { super(); }
   eq(other: ImageWidget) { return this.path === other.path && this.alt === other.alt && this.storage === other.storage && this.prefix === other.prefix && this.sourceVisible === other.sourceVisible; }
   toDOM(view: EditorView) {
@@ -115,26 +116,72 @@ class ImageWidget extends WidgetType {
     figure.className = 'cm-embed-image';
     styleMediaList(figure, this.prefix, this.sourceVisible);
     editMediaSource(figure, view);
-    const image = document.createElement('img');
-    image.alt = this.alt;
-    image.decoding = 'async';
-    image.onload = () => view.requestMeasure();
-    image.onerror = () => { figure.textContent = '画像を表示できませんでした。'; };
     const open = document.createElement('button');
     open.type = 'button';
     open.setAttribute('aria-label', this.alt ? `${this.alt}を拡大` : '画像を拡大');
     open.setAttribute('aria-haspopup', 'dialog');
     // 画像を開くときにカーソルを移動してソース行を展開しない。
     open.addEventListener('mousedown', event => event.preventDefault());
-    open.append(image); figure.append(open);
-    this.observer = new ResizeObserver(() => view.requestMeasure()); this.observer.observe(figure);
-    void this.storage.imageUrl(this.path).then(url => {
-      if (this.disposed) URL.revokeObjectURL(url);
-      else { this.objectUrl = url; image.src = url; }
-    }).catch(() => { if (!this.disposed) figure.textContent = '画像が見つかりません。'; });
+    const retry = document.createElement('button');
+    retry.type = 'button';
+    retry.className = 'image-retry';
+    retry.onmousedown = event => event.preventDefault();
+    open.hidden = true; figure.append(open, retry);
+    const observer = new ResizeObserver(() => view.requestMeasure());
+    observer.observe(figure);
+    let stopped = false, loading = false, failed = false, objectUrl = '', attempts = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const delays = [1200, 4000, 12000, 30000];
+    const load = async (reload = false) => {
+      if (loading || stopped) return;
+      clearTimeout(timer);
+      loading = true;
+      retry.disabled = true;
+      retry.textContent = '画像を読み込み中…';
+      let url: string | undefined;
+      try {
+        url = await this.storage.imageUrl(this.path, reload);
+        if (stopped) return;
+        const candidate = new Image();
+        candidate.alt = this.alt;
+        candidate.decoding = 'async';
+        candidate.src = url;
+        await candidate.decode();
+        if (stopped) return;
+        if (objectUrl) URL.revokeObjectURL(objectUrl);
+        open.replaceChildren(candidate);
+        objectUrl = url;
+        url = undefined;
+        retry.hidden = true; open.hidden = false;
+        failed = false; attempts = 0;
+        view.requestMeasure();
+      } catch {
+        if (stopped) return;
+        failed = true;
+        retry.hidden = false; retry.disabled = false;
+        retry.textContent = '画像を再読み込み';
+        if (this.storage.onImageRefresh && attempts < delays.length) {
+          timer = setTimeout(() => {
+            if (document.visibilityState === 'visible') void load(true);
+          }, delays[attempts++]);
+        }
+      } finally {
+        if (url) URL.revokeObjectURL(url);
+        loading = false;
+      }
+    };
+    retry.onclick = () => { attempts = 0; void load(true); };
+    const unsubscribe = this.storage.onImageRefresh?.(changed => {
+      if (failed || changed.has(this.path)) void load(true);
+    });
+    imageCleanups.set(figure, () => {
+      stopped = true; clearTimeout(timer); unsubscribe?.(); observer.disconnect();
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    });
+    void load();
     return figure;
   }
-  destroy() { this.disposed = true; this.observer?.disconnect(); if (this.objectUrl) URL.revokeObjectURL(this.objectUrl); }
+  destroy(dom: HTMLElement) { imageCleanups.get(dom)?.(); imageCleanups.delete(dom); }
   get estimatedHeight() { return 280; }
   ignoreEvent(event: Event) {
     if (event.target instanceof Element && event.target.closest('button')) return true;
@@ -469,6 +516,7 @@ export function createEditor(options: EditorOptions): { view: EditorView; destro
         history(), markdown({ codeLanguages: codeLanguage }), syntaxHighlighting(highlighting), EditorView.lineWrapping, drawSelection(), highlightActiveLine(), dropCursor(),
         EditorView.scrollMargins.of(() => ({ top: 56, bottom: 24 })),
         placeholder('ただ、書く。'), markdownTables, documentInfo, mediaExtension(options), insertions, indentUnit.of('   '),
+        japaneseTypesetting(state => state.field(documentInfo)),
         EditorView.contentAttributes.of({ 'aria-label': 'ノート本文', 'aria-multiline': 'true', spellcheck: 'false', autocapitalize: 'off', autocorrect: 'off' }),
         keymap.of([
           { key: 'ArrowUp', run: editor => enterMedia(editor, -1), shift: editor => enterMedia(editor, -1, true) },

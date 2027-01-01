@@ -4,7 +4,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { EditorView } from '@codemirror/view';
 import { createEditor } from './lib/editor';
 import { isExternalUrl, noteTitle, pagePath, toMarkdown, type Reference } from './lib/transformer';
-import { StorageManager, switchLocation, createBackend, loadSettings, persistSettings, persistLastFile, relocateImages, safeRelativePath, mobile, native, type Note, type Settings } from './lib/storage';
+import { StorageManager, switchLocation, createBackend, loadSettings, persistSettings, persistLastFile, relocateImages, safeRelativePath, ios, mobile, native, type Note, type Settings } from './lib/storage';
 import { workspaceChannel, workspaceLock } from './lib/workspace';
 import { scrollIndicator } from './lib/scrollbar';
 import { titlePreview } from './lib/title-preview';
@@ -17,13 +17,15 @@ import { PaperNotebook, isPaperPath } from './lib/paper-notebook';
 import { createPaperClient } from './lib/paper-native';
 import type { PaperClient, PaperFile } from './lib/paper-client';
 import FolderSettings, { rememberFolder } from './components/FolderSettings';
-import { FolderBackend, folderStateStore, locationKey, type Folder } from './lib/folder-backend';
+import { FolderBackend, folderStateStore, locationKey, pickFolder, type Folder } from './lib/folder-backend';
 import { FolderStorage, type FolderStatus } from './lib/folder-storage';
 import { executeFolderCopy, type FolderCopyPlan } from './lib/folder-copy';
 import PaperSettings from './components/PaperSettings';
 import ImageViewer from './components/ImageViewer';
 import AnimatedWordmark from './components/AnimatedWordmark';
 import PublicationIcon from './components/PublicationIcon';
+import { Typeset } from './components/Typeset';
+import { version } from '../package.json';
 import { ArticlePublisher, GitHubRepository, loadGithubToken, saveGithubToken, targetKey, validatePublishingTarget } from './lib/github-publisher';
 
 type PaletteAction = { id: string; label: string; detail: string; kind: 'note' | 'action'; run(): void | Promise<void> };
@@ -36,7 +38,69 @@ function nearEnd(element: HTMLElement) {
 
 const introduction = '# 余白から、はじめる。\n\n考えていることを、ひとつずつ。\n言葉にすると、少しだけ輪郭が見えてくる。\n\npure は、書くための静かな場所です。\n\n⌘ L でノートを探す。⌘ N で新しく書く。\n[思いついたこと] のように囲めば、タグになります。\n同じタグの文章を、まとめて見返せます。\n\n画像を置く。動画の URL を貼る。\n書いたものは、ふつうの Markdown として残ります。\n';
 
+async function openFolder(folder: Folder, connecting: boolean, owner = 'main') {
+  const manager = new FolderStorage(folder, new FolderBackend(folder.id, folder.identity), await folderStateStore(folder), owner);
+  await manager.initialize(connecting);
+  return manager;
+}
+
+type Startup = { settings: Settings; manager?: FolderStorage };
+
 export default function App(props: { initialArticle?: string } = {}) {
+  if (!native || !ios) return <Workspace {...props} />;
+
+  // Keep the editor, its shortcuts, imports and local welcome note out of the
+  // iOS setup flow. A saved bookmark can still open its own offline cache.
+  const [startup, setStartup] = createSignal<Startup>();
+  const [previous, setPrevious] = createSignal<Settings>();
+  const [working, setWorking] = createSignal(false);
+  const [error, setError] = createSignal('');
+  onMount(async () => {
+    try {
+      const current = await loadSettings();
+      if (current.external) setStartup({ settings: current });
+      else {
+        document.documentElement.dataset.theme = current.theme ?? 'auto';
+        setPrevious(current);
+      }
+    } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
+  });
+  const choose = async () => {
+    const current = previous();
+    if (!current || working()) return;
+    setWorking(true); setError('');
+    try {
+      const folder = await pickFolder();
+      if (!folder) return;
+      const manager = await openFolder(folder, true);
+      const settings = await persistSettings(switchLocation(current, folder), current);
+      sessionStorage.removeItem('pure-restore-visit');
+      setStartup({ settings, manager });
+    } catch (e) {
+      setError(String(e).includes('PURE_RECONNECT') ? 'アクセスできません。フォルダを選び直してください。' : e instanceof Error ? e.message : String(e));
+    } finally { setWorking(false); }
+  };
+  return <Show when={startup()} keyed fallback={
+    <main class="folder-start" aria-label="pure">
+      <section>
+        <AnimatedWordmark active={!working()} />
+        <Show when={previous()} fallback={<Show when={error()}>
+          <button type="button" class="save-button" onClick={() => location.reload()}>設定を読み直す</button>
+        </Show>}>
+          <h1>記事の保存先</h1>
+          <p>「ファイル」で Dropbox または iCloud Drive のフォルダを選んでください。Mac と共有する場合は、同じフォルダを選びます。</p>
+          <button type="button" class="save-button" disabled={working()} onClick={choose}>{working() ? '確認しています…' : 'フォルダを選ぶ'}</button>
+          <details><summary>保存先が見つからないとき</summary>
+            <p>「ファイル」の「ブラウズ」→「…」→「編集」で保存先を有効にしてください。Dropbox でフォルダを選べない場合は iCloud Drive をお使いください。</p>
+          </details>
+        </Show>
+        <Show when={error()}><p role="alert" class="settings-error">{error()}</p></Show>
+      </section>
+    </main>
+  }>{start => <Workspace initialArticle={start.manager ? undefined : props.initialArticle} startup={start} />}</Show>;
+}
+
+function Workspace(props: { initialArticle?: string; startup?: Startup }) {
   // A child keeps its own recovery journal, including across a webview reload.
   const recoverySession = props.initialArticle ? sessionStorage.getItem('pure-recovery-session') || crypto.randomUUID() : '';
   if (recoverySession) sessionStorage.setItem('pure-recovery-session', recoverySession);
@@ -191,12 +255,8 @@ export default function App(props: { initialArticle?: string } = {}) {
     await reloadNotes();
   }
   async function makeStorage(current: Settings, connecting = false) {
-    if (current.external) {
-      const folder = current.external;
-      const manager = new FolderStorage(folder, new FolderBackend(folder.id, folder.identity), await folderStateStore(folder), recoverySession || 'main');
-      await manager.initialize(connecting);
-      return manager;
-    }
+    if (current.external) return openFolder(current.external, connecting, recoverySession || 'main');
+    if (native && ios) throw new Error('記事の保存先を選んでください。');
     const manager = new StorageManager(await createBackend(current));
     await manager.initialize();
     return manager;
@@ -417,7 +477,8 @@ export default function App(props: { initialArticle?: string } = {}) {
     setHomeLimit(restore?.limit ?? pageSize);
     setSwipedRow(null); setActivePath(''); setHome(true); setHomeTag(tag); setHomeQuery(restore?.query ?? '');
     document.title = tag ? `${tag} — pure` : 'pure'; closePalette();
-    await reloadNotes(!mobile);
+    await reloadNotes(!mobile && !(storage instanceof FolderStorage));
+    if (storage instanceof FolderStorage) refreshCloud();
     requestAnimationFrame(() => { if (home()) homeScroller.scrollTop = restore?.scroll ?? 0; });
   }
   async function newPage() {
@@ -654,6 +715,7 @@ export default function App(props: { initialArticle?: string } = {}) {
         ++notesReload; setSettings(next); bindStorage(manager); paperNotebook = notebook; setNotes(initial);
         setActivePath(''); setHome(true); setHomeTag(''); setHomeQuery(''); setHomeLimit(pageSize);
         setVisibilityFilter('all'); history.reset(); document.title = 'pure'; homeScroller.scrollTop = 0;
+        if (manager instanceof FolderStorage) scheduleRescan(manager);
       } else {
         if (tokenDraft().trim() !== githubToken()) {
           await saveGithubToken(tokenDraft().trim()); setGithubToken(tokenDraft().trim());
@@ -668,9 +730,12 @@ export default function App(props: { initialArticle?: string } = {}) {
   async function refreshFolder(retry: boolean) {
     if (!(storage instanceof FolderStorage)) return;
     const manager = storage;
-    await flush(); await manager.refresh();
+    await diskRefresh; await flush();
+    if (storage !== manager) return;
+    await manager.refresh();
     if (retry) await manager.retry();
     await reloadNotes(false); await reloadActiveArticle();
+    updateMetadata(manager); scheduleRescan(manager);
   }
   async function recoverFolderItem(id: string) {
     if (!(storage instanceof FolderStorage)) return;
@@ -681,18 +746,47 @@ export default function App(props: { initialArticle?: string } = {}) {
   }
   function updateDraft(key: keyof Settings, value: string | boolean) { setDraft(previous => previous ? { ...previous, [key]: value } : null); }
   let diskRefresh: Promise<void> | undefined;
-  async function refreshFromDisk() {
-    if (!ready() || busy()) return;
+  const [checkingFolder, setCheckingFolder] = createSignal(false);
+  let rescans: ReturnType<typeof setTimeout>[] = [];
+  let indexing: FolderStorage | undefined;
+  function updateMetadata(manager: FolderStorage) {
+    if (disposed || manager !== storage || indexing === manager) return;
+    indexing = manager;
+    void manager.refreshMetadata().then(changed => {
+      if (changed && !disposed && storage === manager) return reloadNotes(false);
+    }).catch(error => { if (storage === manager) report(String(error)); })
+      .finally(() => { if (indexing === manager) indexing = undefined; });
+  }
+  // A Files provider often returns its previous snapshot immediately after
+  // wake-up, then delivers the remote entries in subsequent enumerations.
+  function scheduleRescan(manager: FolderStorage) {
+    rescans.forEach(clearTimeout);
+    rescans = [2500, 10000].map(ms => setTimeout(() => {
+      if (manager === storage && document.visibilityState === 'visible') void refreshFromDisk(true);
+    }, ms));
+  }
+  function refreshCloud() {
+    if (!(storage instanceof FolderStorage)) return;
+    scheduleRescan(storage);
+    void refreshFromDisk(true);
+  }
+  async function refreshFromDisk(folderOnly = false) {
+    if (disposed || !ready() || busy()) return;
     if (diskRefresh) return diskRefresh;
+    const manager = storage;
+    if (manager instanceof FolderStorage) setCheckingFolder(true);
     diskRefresh = (async () => {
-      await flush();
-      const manager = storage;
-      await manager.refresh();
-      if (storage !== manager) return;
-      await reloadNotes(false);
+      if (!folderOnly) await flush();
+      const changed = await manager.refresh();
+      if (disposed || storage !== manager) return;
+      if (changed || !folderOnly) await reloadNotes(false);
       if (publisher && !publishingPaused && !(manager instanceof FolderStorage)) await syncPublished().catch(() => undefined);
-      await paperNotebook?.refresh(); await reloadActiveArticle();
-    })().catch(error => report(String(error))).finally(() => { diskRefresh = undefined; });
+      if (!folderOnly) await paperNotebook?.refresh();
+      if (!folderOnly || !isPaperPath(activePath())) await reloadActiveArticle();
+      if (manager instanceof FolderStorage) updateMetadata(manager);
+    })().catch(error => {
+      if (storage === manager && (!folderOnly || manager instanceof FolderStorage && manager.status.reconnect)) report(String(error));
+    }).finally(() => { diskRefresh = undefined; setCheckingFolder(false); });
     return diskRefresh;
   }
   function scrollOutline(event: WheelEvent) {
@@ -734,9 +828,9 @@ export default function App(props: { initialArticle?: string } = {}) {
     });
     const boot = async () => {
       try {
-        const currentSettings = await loadSettings();
+        const currentSettings = props.startup?.settings ?? await loadSettings();
         setSettings(currentSettings);
-        const manager = await makeStorage(currentSettings);
+        const manager = props.startup?.manager ?? await makeStorage(currentSettings);
         bindStorage(manager);
         if (native) {
           const client = createPaperClient();
@@ -752,7 +846,8 @@ export default function App(props: { initialArticle?: string } = {}) {
         setReady(true);
         if (manager instanceof FolderStorage) {
           rememberFolder(manager.folder);
-          void manager.refresh().then(() => { if (manager === storage) return reloadNotes(false); }).catch(error => report(String(error)));
+          if (props.startup?.manager) { scheduleRescan(manager); updateMetadata(manager); }
+          else refreshCloud();
         } else if (publisher) void syncPublished().catch(() => undefined);
         if (paperConnected()) void paperNotebook?.refresh().then(() => reloadActiveArticle()).catch(error => report(String(error)));
         const restore = sessionStorage.getItem('pure-restore-visit');
@@ -822,9 +917,12 @@ export default function App(props: { initialArticle?: string } = {}) {
         else palette() ? closePalette() : openPalette();
       }
     };
-    const visibility = () => { if (document.visibilityState === 'visible') void refreshFromDisk(); else void flush().catch(error => report(String(error))); };
+    const online = () => {
+      if (storage instanceof FolderStorage) scheduleRescan(storage);
+      void refreshFromDisk();
+    };
+    const visibility = () => { if (document.visibilityState === 'visible') online(); else void flush().catch(error => report(String(error))); };
     const pagehide = () => { void flush().catch(() => undefined); };
-    const online = () => { void refreshFromDisk(); };
     const swipe = new HistorySwipe();
     let hintTimer: ReturnType<typeof setTimeout> | undefined;
     const handleSwipe = (event: Parameters<typeof swipe.feed>[0], target: Element | null) => {
@@ -937,10 +1035,18 @@ export default function App(props: { initialArticle?: string } = {}) {
     window.addEventListener('pagehide', pagehide);
     window.addEventListener('online', online);
     window.addEventListener('focus', online);
+    let lastFullRefresh = performance.now();
     const retry = setInterval(() => {
-      if (ready() && !busy() && document.visibilityState === 'visible') void refreshFromDisk();
-    }, 60_000);
+      if (!ready() || busy() || document.visibilityState !== 'visible') return;
+      // iOS can coalesce ticks after sleeping. Use elapsed time, not tick count.
+      const now = performance.now();
+      if (now - lastFullRefresh >= 59_000) {
+        lastFullRefresh = now;
+        void refreshFromDisk();
+      } else if (storage instanceof FolderStorage) void refreshFromDisk(true);
+    }, 30_000);
     onCleanup(() => {
+      rescans.forEach(clearTimeout);
       disposed = true; clearTimeout(hintTimer); clearTimeout(clickTimer); clearTimeout(timer); clearTimeout(toastTimer); clearInterval(retry);
       clearTimeout(sharedTimer); workspace?.close();
       paper.removeEventListener('touchstart', touchstart, true); paper.removeEventListener('touchmove', touchmove, true); paper.removeEventListener('touchend', touchend, true); paper.removeEventListener('touchcancel', cancelTouch, true); paper.removeEventListener('click', click, true);
@@ -958,13 +1064,20 @@ export default function App(props: { initialArticle?: string } = {}) {
       <div class="home-scroll" ref={homeScroller} onScroll={event => {
         if (mobile && homeLimit() < homeNotes().length && nearEnd(event.currentTarget)) setHomeLimit(n => n + pageSize);
       }}>
-        <header class="home-heading"><h1><Show when={!homeTag()} fallback={homeTag()}><AnimatedWordmark active={home() && !palette()} /></Show></h1></header>
+        <header class="home-heading"><h1><Show when={!homeTag()} fallback={homeTag()}><AnimatedWordmark active={home() && !palette()} /></Show></h1>
+          <Show when={settings()?.external}>
+            <button type="button" class="folder-refresh" disabled={busy() || checkingFolder()} aria-label="フォルダを再読み込み" title="フォルダを再読み込み" onClick={refreshCloud}>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2 6.4M20 5.5V11h-5.5" /></svg>
+              <span aria-live="polite">{checkingFolder() ? '確認中' : folderStatus()?.detail ? folderStatus()?.label : '更新'}</span>
+            </button>
+          </Show>
+        </header>
         <div class="home-search"><input type="search" aria-label="記事を探す" placeholder="タイトル、タグで探す" value={homeQuery()} onInput={event => { setHomeLimit(pageSize); setHomeQuery(event.currentTarget.value); }} /><Show when={homeQuery()}><button type="button" onClick={() => setHomeQuery('')}>すべて</button></Show></div>
         <div class="publication-filters" role="group" aria-label="記事の公開範囲"><For each={[{ value: 'all' as const, label: 'すべて' }, { value: 'private' as const, label: '非公開' }, { value: 'public' as const, label: '公開' }]}>{filter => <button type="button" aria-pressed={visibilityFilter() === filter.value} onClick={() => { setHomeLimit(pageSize); setVisibilityFilter(filter.value); }}>{filter.label}</button>}</For></div>
         <div class="note-grid"><For each={visibleNotes()}>{note => <article class="note-card" data-note-path={note.path} classList={{ 'is-swiping': rowSwipe(note.path)?.dragging, 'is-revealed': (rowSwipe(note.path)?.offset ?? 0) < 0, 'is-delete-ready': rowSwipe(note.path)?.full }} style={{ '--row-offset': `${rowSwipe(note.path)?.offset ?? 0}px` }}>
           <Show when={mobile && !isPaperPath(note.path)}><button class="note-delete" type="button" aria-label={`${note.title}を削除`} tabindex={isSwiped(note.path) ? 0 : -1} disabled={busy()} onClick={() => void deleteArticle(note.path)}>削除</button></Show>
           <div class="note-card-content">
-            <button class="note-title" data-preview-path={note.path} type="button" disabled={!ready() || busy()} onClick={event => activateNote(event, note.path)} onDblClick={() => { if (!mobile) { clearTimeout(clickTimer); void openArticleWindow(note.path); } }}>{note.title}</button>
+            <button class="note-title" data-preview-path={note.path} type="button" disabled={!ready() || busy()} onClick={event => activateNote(event, note.path)} onDblClick={() => { if (!mobile) { clearTimeout(clickTimer); void openArticleWindow(note.path); } }}><Typeset text={note.title} /></button>
             <div class="note-tags">
               <Show when={note.publication?.visibility === 'public'}><PublicationIcon label="公開" status={publishStatus()} /></Show>
               <Show when={note.publication?.visibility === 'private' && publishStatus() !== '公開先は最新です'}><PublicationIcon pending label="取り下げ設定あり" status={publishStatus()} /></Show>
@@ -986,7 +1099,7 @@ export default function App(props: { initialArticle?: string } = {}) {
     <Show when={ready() && !home() && !mobile && outline().length > 0}>
       <aside class="article-outline" onWheel={scrollOutline} style={{ '--toc-trigger-width': `${outlineGutter()}px` }}>
         <button class="outline-trigger" type="button" aria-label="目次を表示" onClick={event => event.currentTarget.parentElement?.querySelector<HTMLButtonElement>('nav button')?.focus()} />
-        <nav class="outline-panel" aria-label="記事の目次"><For each={outline()}>{heading => <button type="button" class="outline-heading" data-preview-path={heading === outlineTitle() ? activePath() : undefined} classList={{ 'is-current': heading.from === outlineCurrent() }} aria-current={heading.from === outlineCurrent() ? 'location' : undefined} style={{ '--toc-depth': String(heading.level - outlineLevel()) }} onClick={() => jumpToHeading(heading)}>{heading.title}</button>}</For></nav>
+        <nav class="outline-panel" aria-label="記事の目次"><For each={outline()}>{heading => <button type="button" class="outline-heading" data-preview-path={heading === outlineTitle() ? activePath() : undefined} classList={{ 'is-current': heading.from === outlineCurrent() }} aria-current={heading.from === outlineCurrent() ? 'location' : undefined} style={{ '--toc-depth': String(heading.level - outlineLevel()) }} onClick={() => jumpToHeading(heading)}><Typeset text={heading.title} /></button>}</For></nav>
       </aside>
     </Show>
     <div class="history-swipe" classList={{ 'is-visible': !!swipeHint(), 'is-forward': swipeHint()?.side === 1, 'is-unavailable': !swipeHint()?.available }} style={{ '--swipe-progress': String(swipeHint()?.progress ?? 0) }} aria-hidden="true"><span>{swipeHint()?.side === 1 ? '›' : '‹'}</span></div>
@@ -1010,7 +1123,7 @@ export default function App(props: { initialArticle?: string } = {}) {
           </fieldset>
           <Show when={native}><PaperSettings client={paperClient()} connected={paperConnected()} status={paperStatus()} onConnected={paperConnectionChanged} /></Show>
           <p class="settings-error" role="alert">{settingsError()}</p>
-          <div class="settings-footer"><span>pure <span class="version">0.2</span></span><button type="submit" class="save-button" disabled={busy()}>{busy() ? '保存しています' : '設定を保存'}</button></div>
+          <div class="settings-footer"><span>pure <span class="version">{version}</span></span><button type="submit" class="save-button" disabled={busy()}>{busy() ? '保存しています' : '設定を保存'}</button></div>
         </form>}>
           <div class="palette-search"><input ref={searchInput} type="text" role="combobox" aria-label="ノートを検索、または新しくつくる" aria-autocomplete="list" aria-controls="note-options" aria-expanded="true" aria-activedescendant={`option-${selected()}`} placeholder="ノートを探す、つくる。" value={query()} onInput={event => setQuery(event.currentTarget.value)} onKeyDown={event => {
             if (event.isComposing) return;
@@ -1030,7 +1143,7 @@ export default function App(props: { initialArticle?: string } = {}) {
           }}>
             <Show when={filtered().length === 0 && query()}><p class="empty-result">まだ、ここには何もありません。</p></Show>
             <For each={visibleActions()}>{(action, index) => <button type="button" role="option" id={`option-${index()}`} aria-selected={isSelected(index())} aria-posinset={index() + 1} aria-setsize={actions().length} class="palette-option" classList={{ 'is-action': action.kind === 'action', 'is-current': action.id === activePath() }} disabled={busy()} onPointerMove={event => { if (event.pointerType !== 'touch') setSelected(index()); }} onClick={() => void run(action)}>
-              <span class="option-name" data-preview-path={action.kind === 'note' ? action.id : undefined}>{action.label}</span><span class="option-detail">{action.detail}</span><span class="option-enter" aria-hidden="true">↵</span>
+              <span class="option-name" data-preview-path={action.kind === 'note' ? action.id : undefined}><Typeset text={action.label} /></span><span class="option-detail">{action.detail}</span><span class="option-enter" aria-hidden="true">↵</span>
             </button>}</For>
           </div>
           <div class="palette-footer"><span>pure</span><span>↑ ↓ 選ぶ <span class="footer-space">↵ 開く</span></span></div>

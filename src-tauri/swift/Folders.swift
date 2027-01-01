@@ -4,7 +4,9 @@ import Darwin
 
 enum FolderError: String, Error {
     case invalid = "外部フォルダで扱えないパスまたはファイルです。"
+    case local = "pure の端末内フォルダは選べません。Dropbox または iCloud Drive のフォルダを選んでください。"
     case reconnect = "PURE_RECONNECT フォルダをもう一度選択してください。"
+    case download = "PURE_DOWNLOAD ファイルの取得を待っています。"
     case unavailable = "フォルダにアクセスできません。接続とファイルのダウンロード状況を確認してください。"
     case conflict = "PURE_CONFLICT フォルダの内容が変わっています。"
     case busy = "すでにファイル選択画面が開いています。"
@@ -37,11 +39,30 @@ private func access<T>(_ url: URL, _ action: () throws -> T) rethrows -> T {
     return try action()
 }
 
-private func coordinate<T>(_ item: URL, operation: String, action: (URL) throws -> T) throws -> T {
+// An unreachable provider has not necessarily revoked its access grant.
+private func locationError(_ code: Int32) -> FolderError {
+    switch code {
+    case EAGAIN, EIO, ETIMEDOUT, ENETUNREACH, ENETDOWN, ENOTCONN, ESTALE: return .download
+    default: return .reconnect
+    }
+}
+
+// A file provider may stop responding when the device goes offline. Cancel
+// only pending read claims, never an accessor that has started or a mutation.
+private func coordinate<T>(_ item: URL, operation: String, until deadline: DispatchTime? = nil,
+                           action: (URL) throws -> T) throws -> T {
     var result: Result<T, Error>?
     var error: NSError?
     let coordinator = NSFileCoordinator()
+    let cancel = DispatchWorkItem { [weak coordinator] in coordinator?.cancel() }
+    if ["identity", "list", "read"].contains(operation) {
+        let limit = deadline ?? .now() + .seconds(15)
+        guard limit > .now() else { throw FolderError.download }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: limit, execute: cancel)
+    }
+    defer { cancel.cancel() }
     func perform(_ url: URL) {
+        cancel.cancel()
         result = Result {
             // Do not follow a provider move into another folder or replace a renamed file.
             guard url.standardizedFileURL.path == item.standardizedFileURL.path else { throw FolderError.conflict }
@@ -49,14 +70,21 @@ private func coordinate<T>(_ item: URL, operation: String, action: (URL) throws 
         }
     }
     switch operation {
-    case "list":
+    case "identity":
         coordinator.coordinate(readingItemAt: item, options: [.withoutChanges, .immediatelyAvailableMetadataOnly], error: &error, byAccessor: perform)
+    case "list":
+        // The children of a directory are its contents. Metadata-only
+        // coordination can return an old or empty listing from Files.
+        coordinator.coordinate(readingItemAt: item, options: .withoutChanges, error: &error, byAccessor: perform)
     case "read":
         coordinator.coordinate(readingItemAt: item, options: [], error: &error, byAccessor: perform)
     default:
         coordinator.coordinate(writingItemAt: item, options: operation == "remove" ? .forDeleting : [], error: &error, byAccessor: perform)
     }
-    if let error { throw error }
+    if let error {
+        if error.domain == NSCocoaErrorDomain && error.code == NSUserCancelledError { throw FolderError.download }
+        throw error
+    }
     guard let result else { throw FolderError.unavailable }
     return try result.get()
 }
@@ -74,22 +102,20 @@ private final class Directory {
     @discardableResult
     func checkLocation(_ url: URL) throws -> stat {
         var current = stat(), pinned = stat()
-        guard lstat(url.path, &current) == 0, fstat(fd, &pinned) == 0,
-              current.st_dev == pinned.st_dev, current.st_ino == pinned.st_ino else { throw FolderError.reconnect }
+        guard lstat(url.path, &current) == 0, fstat(fd, &pinned) == 0 else { throw locationError(errno) }
+        guard current.st_dev == pinned.st_dev, current.st_ino == pinned.st_ino else { throw FolderError.reconnect }
         return pinned
     }
 
     func identity(at folder: URL) throws -> String {
         // Use the opened directory, not the path, bookmark bytes or timestamps.
         // A volume UUID survives remounts; fall back to the device on other volumes.
-        do {
-            return try coordinate(folder, operation: "list") { url in
-                let uuid = try url.resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString
-                let info = try checkLocation(url)
-                let volume = uuid ?? "device-\(info.st_dev)"
-                return digest(Data("v1:\(volume):\(info.st_ino):\(info.st_gen)".utf8))
-            }
-        } catch { throw FolderError.reconnect }
+        try coordinate(folder, operation: "identity") { url in
+            let uuid = try url.resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString
+            let info = try checkLocation(url)
+            let volume = uuid ?? "device-\(info.st_dev)"
+            return digest(Data("v1:\(volume):\(info.st_ino):\(info.st_gen)".utf8))
+        }
     }
 
     func child(_ name: String, create: Bool) throws -> Directory? {
@@ -109,27 +135,40 @@ private final class Directory {
         if fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0 { return info }
         guard errno == ENOENT else { throw FolderError.unavailable }
         // An iCloud placeholder is not evidence of absence.
-        if fstatat(fd, ".\(name).icloud", &info, AT_SYMLINK_NOFOLLOW) == 0 || errno != ENOENT {
-            throw FolderError.unavailable
-        }
+        if fstatat(fd, ".\(name).icloud", &info, AT_SYMLINK_NOFOLLOW) == 0 { throw FolderError.download }
+        guard errno == ENOENT else { throw FolderError.unavailable }
         return nil
     }
 
     func read(_ name: String) throws -> Data? {
         guard let info = try metadata(name) else { return nil }
         guard info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1 else { throw FolderError.invalid }
+        let pending = info.st_flags & UInt32(SF_DATALESS) != 0
+        // Keep the nonblocking open guard against FIFO substitutions. A
+        // provider may need a blocking read to populate the regular file.
         let file = openat(fd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
-        guard file >= 0 else { throw FolderError.unavailable }
+        guard file >= 0 else { throw pending || errno == EAGAIN ? FolderError.download : FolderError.unavailable }
         defer { close(file) }
         var current = stat()
-        guard fstat(file, &current) == 0, current.st_ino == info.st_ino, current.st_dev == info.st_dev,
-              current.st_mode & S_IFMT == S_IFREG, current.st_nlink == 1 else { throw FolderError.conflict }
+        guard fstat(file, &current) == 0, current.st_mode & S_IFMT == S_IFREG, current.st_nlink == 1,
+              fcntl(file, F_SETFL, 0) == 0 else { throw FolderError.unavailable }
+        // Materializing an evicted item can replace its inode. In that case
+        // accept only bytes still linked at the precise coordinated name.
+        guard current.st_dev == info.st_dev, pending || current.st_ino == info.st_ino
+            else { throw FolderError.conflict }
         let bytes = try FileHandle(fileDescriptor: file, closeOnDealloc: false).readToEnd() ?? Data()
         var end = stat()
         guard fstat(file, &end) == 0, end.st_flags & UInt32(SF_DATALESS) == 0,
-              bytes.count == current.st_size, bytes.count == end.st_size,
-              end.st_mtimespec.tv_sec == current.st_mtimespec.tv_sec,
-              end.st_mtimespec.tv_nsec == current.st_mtimespec.tv_nsec else { throw FolderError.unavailable }
+              bytes.count == end.st_size else { throw FolderError.download }
+        guard let linked = try metadata(name), linked.st_ino == end.st_ino, linked.st_dev == end.st_dev,
+              linked.st_nlink == 1, linked.st_mode & S_IFMT == S_IFREG, linked.st_size == end.st_size,
+              linked.st_mtimespec.tv_sec == end.st_mtimespec.tv_sec,
+              linked.st_mtimespec.tv_nsec == end.st_mtimespec.tv_nsec else { throw FolderError.conflict }
+        if current.st_flags & UInt32(SF_DATALESS) == 0 {
+            guard bytes.count == current.st_size,
+                  end.st_mtimespec.tv_sec == current.st_mtimespec.tv_sec,
+                  end.st_mtimespec.tv_nsec == current.st_mtimespec.tv_nsec else { throw FolderError.unavailable }
+        }
         return bytes
     }
 
@@ -157,36 +196,73 @@ private final class Directory {
     }
 }
 
-private func list(_ dir: Directory, _ url: URL, _ prefix: [String] = []) throws -> [[String: Any]] {
-    try dir.checkLocation(url)
+// A refresh can present available notes even if one subfolder is offline.
+// The strict list used before renaming/copying must still fail on any gap.
+private struct Listing {
+    let allowPartial: Bool
+    let deadline = DispatchTime.now() + .seconds(15)
     var files: [[String: Any]] = []
-    let entries = try FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: [.isPackageKey, .isHiddenKey])
-    for entry in entries {
+    var partial = false
+
+    mutating func inspect(_ dir: Directory, _ entry: URL, _ prefix: [String]) throws -> Bool {
         let diskName = entry.lastPathComponent
-        // Some versions of iCloud expose a hidden placeholder prior to download.
         let placeholder = diskName.hasPrefix(".") && diskName.hasSuffix(".icloud")
         let name = placeholder ? String(diskName.dropFirst().dropLast(7)) : diskName
-        guard validName(name) else { continue }
+        guard validName(name) else { return false }
         let parts = prefix + [name]
-        try access(entry) {
-            let flags = try entry.resourceValues(forKeys: [.isPackageKey, .isHiddenKey])
-            if placeholder {
-                guard FileManager.default.isUbiquitousItem(at: entry), allowedFile(parts) else { return }
-            } else if flags.isHidden == true { return }
-            guard let info = try dir.metadata(diskName) else { throw FolderError.unavailable }
-            if info.st_mode & S_IFMT == S_IFDIR {
-                guard !placeholder, prefix.first?.lowercased() != "assets", flags.isPackage != true else { return }
-                guard let child = try dir.child(name, create: false) else { throw FolderError.unavailable }
-                files += try list(child, entry, parts)
-            } else if info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1, allowedFile(parts) {
-                let time = info.st_mtimespec
-                files.append(["path": parts.joined(separator: "/"),
-                              "updatedAt": time.tv_sec * 1000 + time.tv_nsec / 1_000_000,
-                              "stamp": "\(info.st_ino)/\(info.st_size)/\(time.tv_sec)/\(time.tv_nsec)"])
+        guard let info = try dir.metadata(diskName) else { throw FolderError.download }
+        let directory = info.st_mode & S_IFMT == S_IFDIR
+        guard directory || (info.st_mode & S_IFMT == S_IFREG && info.st_nlink == 1 && allowedFile(parts))
+            else { return false }
+        let flags = try entry.resourceValues(forKeys: [.isPackageKey, .isHiddenKey])
+        if placeholder {
+            guard !directory, FileManager.default.isUbiquitousItem(at: entry) else { return false }
+        } else if flags.isHidden == true { return false }
+        if directory { return prefix.first?.lowercased() != "assets" && flags.isPackage != true }
+
+        // Some providers preserve size and mtime when replacing content.
+        // Include local change time and eviction status in the opaque stamp.
+        let time = info.st_mtimespec, change = info.st_ctimespec
+        let stamp = "\(info.st_ino)/\(info.st_size)/\(time.tv_sec)/\(time.tv_nsec)"
+            + "/\(change.tv_sec)/\(change.tv_nsec)/\(info.st_flags & UInt32(SF_DATALESS))"
+        files.append(["path": parts.joined(separator: "/"),
+                      "updatedAt": time.tv_sec * 1000 + time.tv_nsec / 1_000_000, "stamp": stamp])
+        return false
+    }
+
+    mutating func walk(_ url: URL, prefix: [String] = [], opening: (URL) throws -> Directory) throws {
+        let (dir, folders) = try coordinate(url, operation: "list", until: allowPartial ? deadline : nil) { item in
+            let dir = try opening(item)
+            try dir.checkLocation(item)
+            let entries = try FileManager.default.contentsOfDirectory(at: item,
+                includingPropertiesForKeys: [.isPackageKey, .isHiddenKey])
+            var folders: [URL] = []
+            for entry in entries {
+                do {
+                    if try access(entry, { try inspect(dir, entry, prefix) }) { folders.append(entry) }
+                } catch {
+                    guard allowPartial else { throw error }
+                    partial = true
+                }
+            }
+            return (dir, folders)
+        }
+        // Coordinate each directory separately, after releasing its parent.
+        // No file contents are requested by this traversal.
+        for folder in folders {
+            do {
+                try walk(folder, prefix: prefix + [folder.lastPathComponent]) { childURL in
+                    try dir.checkLocation(childURL.deletingLastPathComponent())
+                    guard let child = try dir.child(childURL.lastPathComponent, create: false)
+                        else { throw FolderError.download }
+                    return child
+                }
+            } catch {
+                guard allowPartial else { throw error }
+                partial = true
             }
         }
     }
-    return files
 }
 
 private func perform(_ request: [String: Any]) throws -> Any {
@@ -209,7 +285,7 @@ private func perform(_ request: [String: Any]) throws -> Any {
     #else
     let rootFD = open(folder.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
     #endif
-    guard rootFD >= 0 else { throw FolderError.reconnect }
+    guard rootFD >= 0 else { throw locationError(errno) }
     let directory = try Directory(rootFD)
     if operation == "identity" {
         guard path.isEmpty else { throw FolderError.invalid }
@@ -218,9 +294,13 @@ private func perform(_ request: [String: Any]) throws -> Any {
     if let identity = request["identity"] as? String {
         guard try directory.identity(at: folder) == identity else { throw FolderError.reconnect }
     }
-    if operation == "list" {
+    if operation == "list" || operation == "refresh" {
         guard path.isEmpty else { throw FolderError.invalid }
-        return try coordinate(folder, operation: operation) { try list(directory, $0) }
+        var snapshot = Listing(allowPartial: operation == "refresh")
+        try snapshot.walk(folder) { _ in directory }
+        try directory.checkLocation(folder)
+        if operation == "list" { return snapshot.files }
+        return ["files": snapshot.files, "partial": snapshot.partial]
     }
     let parts = path.components(separatedBy: "/")
     guard allowedFile(parts), ["read", "write", "remove"].contains(operation) else { throw FolderError.invalid }
@@ -246,7 +326,17 @@ private func perform(_ request: [String: Any]) throws -> Any {
         parent = child
         base = childURL
     }
-    return try coordinate(base.appendingPathComponent(parts.last!, isDirectory: false), operation: operation) { url -> Any in
+    let item = base.appendingPathComponent(parts.last!, isDirectory: false)
+    // Explicit download requests are for iCloud only. Files providers such
+    // as Dropbox supply their bytes through the coordinated read below.
+    if operation == "read", FileManager.default.isUbiquitousItem(at: item),
+       let values = try? item.resourceValues(forKeys: [.isSymbolicLinkKey, .ubiquitousItemDownloadingStatusKey]),
+       values.ubiquitousItemDownloadingStatus == .notDownloaded {
+        try parent.checkLocation(base)
+        guard values.isSymbolicLink != true else { throw FolderError.invalid }
+        try FileManager.default.startDownloadingUbiquitousItem(at: item)
+    }
+    return try coordinate(item, operation: operation) { url -> Any in
         try parent.checkLocation(url.deletingLastPathComponent())
         let name = url.lastPathComponent
         switch operation {
@@ -254,7 +344,7 @@ private func perform(_ request: [String: Any]) throws -> Any {
             if let current = try parent.read(name) { return current.base64EncodedString() }
             // A provider may list a file whose contents are not currently available.
             let entries = try FileManager.default.contentsOfDirectory(atPath: url.deletingLastPathComponent().path)
-            guard !entries.contains(name) else { throw FolderError.unavailable }
+            guard !entries.contains(name), !entries.contains(".\(name).icloud") else { throw FolderError.download }
         case "write":
             guard let bytes, let expected else { throw FolderError.invalid }
             try parent.replace(url, with: bytes, expected: expected)

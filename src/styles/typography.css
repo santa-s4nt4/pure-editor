@@ -47,6 +47,17 @@ body { color: var(--text-ink); }
 :where(button, input, select) { font: inherit; letter-spacing: inherit; }
 :where(h1, h2, h3) { text-wrap: balance; font-weight: 400; }
 
+/* 和欧のアキは文字を挿入せず直前の語の外側に置く。Safari の
+   自動アキと重複させず、折り返した行頭にもアキを残さない。 */
+:is(.note-title, .outline-heading, .option-name, .cm-line:not(.cm-code-line)) {
+  text-autospace: no-autospace;
+  line-break: strict;
+}
+.palt-gap { margin-inline-end: var(--thin-space); }
+.palt-half-gap { margin-inline-end: calc(var(--thin-space) / 2); }
+.palt-latin { letter-spacing: var(--letter-spacing-latin); }
+.palt-joined { letter-spacing: 0; word-break: keep-all; overflow-wrap: anywhere; }
+
 .cm-editor {
   font-size: var(--font-size-body);
   letter-spacing: var(--letter-spacing-body);
@@ -55,11 +66,11 @@ body { color: var(--text-ink); }
   & .cm-content { caret-color: var(--text-ink); }
   & .cm-line { text-wrap: stable; overflow-wrap: anywhere; }
   & .cm-placeholder { color: var(--text-faint); }
+  & .cm-heading-line { line-height: 1.65; letter-spacing: 0.04em; text-wrap: balance; }
   & :is(.cm-heading-1, .cm-heading-2, .cm-heading-3) { font-size: inherit; }
   & .cm-heading-level-1, &:has(.cm-activeLine.cm-heading-level-1) .cm-cursor { font-size: var(--heading-1-size); }
   & .cm-heading-level-2, &:has(.cm-activeLine.cm-heading-level-2) .cm-cursor { font-size: var(--heading-2-size); }
   & .cm-heading-level-3, &:has(.cm-activeLine.cm-heading-level-3) .cm-cursor { font-size: var(--heading-3-size); }
-  & :is(.cm-heading-1, .cm-heading-2, .cm-heading-3) { text-wrap: balance; }
   & .cm-strong { font-weight: 600; }
   & .cm-emphasis { font-style: italic; }
   & :is(.cm-code, .cm-quote) { color: var(--text-muted); }

@@ -19,7 +19,7 @@ function editorText(bytes: Uint8Array, path: string) {
   return fromMarkdown(diskImagePaths(body, path, '/notes', '/notes/assets', false), undefined, true);
 }
 
-interface Listed extends LocalFile { hash?: string; note?: Note }
+interface Listed extends LocalFile { hash?: string; note?: Note; stale?: boolean }
 export interface Recovery {
   id: string; path: string; hash: string; kind: 'pending' | 'conflict' | 'deleted';
   expected: string; owner: string; target?: string; time: number;
@@ -42,6 +42,9 @@ export class FolderStorage extends StorageManager {
   private connection = '';
   private denied = false;
   private changed = false;
+  private readonly imageReads = new Map<string, Promise<Uint8Array>>();
+  private lastChecked = '';
+  private readonly imageListeners = new Set<(changed: ReadonlySet<string>) => void>();
   private statusListener?: (status: FolderStatus) => void;
   readonly publishPaths = new Set<string>();
   constructor(readonly folder: Folder, readonly shared: CheckedBackend, readonly device: LocalBackend, private owner = 'main') {
@@ -61,8 +64,8 @@ export class FolderStorage extends StorageManager {
   get status(): FolderStatus {
     const pending = this.records.filter(r => r.kind === 'pending').length;
     const conflicts = this.records.filter(r => r.kind === 'conflict').length;
-    const reconnect = this.denied || (!!this.connection && !pending);
-    const label = conflicts ? '競合あり' : reconnect ? '再接続が必要' : pending ? '端末に保存・反映待ち' : 'フォルダに保存済み';
+    const reconnect = this.denied;
+    const label = conflicts ? '競合あり' : reconnect ? '再接続が必要' : pending ? '端末に保存・反映待ち' : this.connection ? 'フォルダの更新待ち' : 'フォルダに保存済み';
     return { label, pending, conflicts, reconnect, records: [...this.records], detail: this.connection };
   }
   onStatus(listener: (status: FolderStatus) => void) {
@@ -71,7 +74,7 @@ export class FolderStorage extends StorageManager {
   }
   private failed(error: unknown) {
     this.denied = String(error).includes('PURE_RECONNECT');
-    this.connection = this.denied ? 'アクセス権を確認し、元のフォルダを選び直してください。' : '接続とファイルのダウンロード状況を確認してください。';
+    this.connection = this.denied ? 'アクセス権を確認し、元のフォルダを選び直してください。' : 'ファイルの取得を待っています。接続後にもう一度確認します。';
   }
   private async locked<T>(task: () => Promise<T>) {
     return workspaceLock('pure-folder:' + this.folder.id, async () => {
@@ -107,9 +110,9 @@ export class FolderStorage extends StorageManager {
   private async cache(path: string, bytes: Uint8Array, updatedAt = Date.now(), retainedHash?: string) {
     const old = this.files.get(path);
     const hash = retainedHash ?? await sha256(bytes);
-    if (old?.hash === hash && (old.note || asset(path))) return;
+    if (old?.hash === hash && !old.stale && (old.note || asset(path))) return;
     if (!retainedHash && old?.hash !== hash) await this.device.write(object(hash), bytes);
-    const file: Listed = { path, hash, updatedAt };
+    const file: Listed = { path, hash, updatedAt, stamp: old?.stamp };
     if (!asset(path)) {
       const text = editorText(bytes, path);
       file.note = { path, updatedAt, title: noteTitle(text, filenameTitle(path)), excerpt: text.replace(/\s+/g, ' ').slice(0, 100),
@@ -125,11 +128,17 @@ export class FolderStorage extends StorageManager {
   }
   override async reloadSharedState() { await this.locked(async () => {}); }
   override async refresh() {
-    return this.locked(async () => {
+    const images = new Set<string>();
+    const changed = await this.locked(async () => {
       let rows: LocalFile[];
-      try { rows = await this.shared.list(); }
+      let partial = false;
+      try {
+        if (this.shared.scan) ({ files: rows, partial } = await this.shared.scan());
+        else rows = await this.shared.list();
+      }
       catch (error) { this.unlisted.clear(); this.failed(error); throw new Error(this.connection); }
-      this.connection = ''; this.denied = false;
+      this.connection = partial ? '一部のファイルは取得待ちです。自動で再確認します。' : '';
+      this.denied = false;
       const live = new Set(rows.map(row => row.path));
       const candidates = new Map<string, string | null>();
       // Absence in a listing is inconclusive. Never propagate it as a deletion.
@@ -137,11 +146,16 @@ export class FolderStorage extends StorageManager {
         const id = noteId(row.path);
         if (id) candidates.set(id, candidates.has(id) ? null : row.path);
         const old = this.files.get(folderPath(row.path));
-        if (old && old.stamp === row.stamp && old.updatedAt === row.updatedAt) continue;
-        const next = { ...old, ...row };
+        if (old && old.stamp === row.stamp && old.updatedAt === row.updatedAt) {
+          if (old.stale && asset(row.path)) images.add(row.path);
+          continue;
+        }
+        if (asset(row.path)) images.add(row.path);
+        const next = { ...old, ...row, stale: !!old?.hash };
         if (next.note) next.note = { ...next.note, updatedAt: row.updatedAt };
         this.files.set(row.path, next); this.changed = true;
       }
+      if (partial) { this.unlisted.clear(); return this.changed; }
       // Another device can send the new name before the old one disappears.
       // Follow a unique ID only after a direct check, never delete either file.
       const recheck = new Set<string>();
@@ -167,6 +181,31 @@ export class FolderStorage extends StorageManager {
       this.unlisted = recheck;
       return this.changed;
     });
+    for (const listener of this.imageListeners) listener(images);
+    return changed;
+  }
+  // The list can be displayed immediately. Refresh metadata for previously
+  // opened notes in small batches, without eagerly downloading a whole library.
+  async refreshMetadata(limit = 6) {
+    const pending = [...this.files.values()].filter(file => file.stale && file.note && !this.own(file.path))
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+    const start = pending.findIndex(file => file.path === this.lastChecked) + 1;
+    const stale = pending.slice(start).concat(pending.slice(0, start)).slice(0, limit);
+    let updated = false;
+    for (const item of stale) {
+      this.lastChecked = item.path;
+      let bytes: Uint8Array | null;
+      try { bytes = await this.shared.read(item.path); }
+      catch { continue; }
+      if (!bytes) continue;
+      await this.locked(async () => {
+        const current = this.files.get(item.path);
+        if (!current?.stale || current.stamp !== item.stamp || current.updatedAt !== item.updatedAt || this.own(item.path)) return;
+        await this.cache(item.path, bytes, item.updatedAt);
+        updated = true;
+      });
+    }
+    return updated;
   }
   override async listNotes(checkDisk = true) {
     if (checkDisk) await this.refresh().catch(() => false);
@@ -198,6 +237,16 @@ export class FolderStorage extends StorageManager {
     } catch (error) { this.failed(error); }
     if (item?.hash) return this.original(item.hash);
     throw new Error(this.connection);
+  }
+  // A hover must not advance an editor's conflict baseline or consume a pending
+  // title/tag refresh while the home list is still showing the previous title.
+  override async previewNote(path: string) {
+    if (isPaperPath(path)) return super.readNote(path);
+    path = this.resolvePath(folderPath(path));
+    const cached = this.files.get(path);
+    const hash = this.own(path)?.hash ?? (!cached?.stale && cached?.hash);
+    const bytes = hash ? await this.original(hash) : await this.shared.read(path);
+    return bytes ? editorText(bytes, path) : null;
   }
   override async readNote(path: string) {
     if (isPaperPath(path)) return super.readNote(path);
@@ -353,13 +402,50 @@ export class FolderStorage extends StorageManager {
     await this.locked(async () => { await this.apply(await this.stage(path, bytes, 'absent')); });
     return path;
   }
-  override async imageUrl(path: string) {
-    if (!asset(folderPath(path))) throw new Error('画像パスが不正です。');
-    const bytes = await this.locked(async () => {
-      const record = this.records.find(r => r.path === path);
-      return record ? this.original(record.hash) : this.fetchBytes(path);
+  override onImageRefresh(listener: (changed: ReadonlySet<string>) => void) {
+    this.imageListeners.add(listener);
+    return () => { this.imageListeners.delete(listener); };
+  }
+  // File providers may spend seconds downloading a placeholder. Do not keep the
+  // note/save lock while waiting for it, or queue every image behind the first.
+  private async readImage(path: string, reload: boolean): Promise<Uint8Array> {
+    const staged = this.records.find(r => r.path === path && r.kind !== 'deleted');
+    if (staged) return this.original(staged.hash);
+    const item = this.files.get(path);
+    if (!reload && item?.hash && item.stamp && !item.stale) {
+      try { return await this.original(item.hash); } catch { /* Refill from the provider. */ }
+    }
+    let bytes: Uint8Array | null;
+    try { bytes = await this.shared.read(path); }
+    catch (error) {
+      if (item?.hash && !reload) return this.original(item.hash);
+      throw error;
+    }
+    if (!bytes?.length) {
+      if (item?.hash && !reload) return this.original(item.hash);
+      throw new Error('画像をまだ取得できません。');
+    }
+    await this.locked(async () => {
+      const current = this.files.get(path);
+      if (current?.stamp !== item?.stamp || current?.updatedAt !== item?.updatedAt ||
+          this.records.some(r => r.path === path)) return;
+      const hash = await this.retain(bytes);
+      await this.cache(path, bytes, current?.updatedAt, hash);
     });
-    if (!bytes) throw new Error('画像が見つかりません。');
+    return bytes;
+  }
+  override async imageUrl(path: string, reload = false) {
+    if (!asset(folderPath(path))) throw new Error('画像パスが不正です。');
+    if (!this.files.has(path)) {
+      const name = sameName(path);
+      path = [...this.files.keys()].find(key => sameName(key) === name) ?? path;
+    }
+    let pending = this.imageReads.get(path);
+    if (!pending) {
+      pending = this.readImage(path, reload).finally(() => this.imageReads.delete(path));
+      this.imageReads.set(path, pending);
+    }
+    const bytes = await pending;
     return URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: 'image/webp' }));
   }
   override async setPublication(path: string, publication: Publication) {

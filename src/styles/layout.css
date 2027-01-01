@@ -27,6 +27,11 @@ button:disabled { cursor: wait; opacity: 0.5; }
 .home-wordmark canvas { display: block; inline-size: var(--wordmark-width); max-inline-size: 100%; block-size: auto; aspect-ratio: 2600 / 1024; }
 .home-heading nav { display: flex; gap: 1.5rem; font-size: 0.85em; }
 .home-heading button { padding: 0; }
+.home-heading .folder-refresh {
+  display: inline-flex; gap: .35em; align-items: center; align-self: center; flex: none;
+  color: var(--text-muted); font-size: .8125rem; min-block-size: 2.75rem;
+  & svg { inline-size: 1.1rem; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+}
 .home-search { display: flex; align-items: baseline; gap: 1rem; margin-block: 2.5rem 3.5rem; font-size: 0.9em; }
 .home-search input { inline-size: min(22rem, 100%); color: var(--text-ink); padding: 0; outline: none; }
 .home-search input::placeholder { color: var(--text-faint); }
@@ -91,6 +96,8 @@ button:disabled { cursor: wait; opacity: 0.5; }
   margin: 0; padding-block: var(--embed-gap); min-block-size: 2em;
   color: var(--text-muted);
   & button { display: block; margin-inline: auto; padding: 0; max-inline-size: 100%; cursor: zoom-in; }
+  & .image-retry { padding: .55rem .9rem; border-radius: .5rem; background: var(--surface-hover); cursor: pointer; font-size: .875rem; }
+  & .image-retry:disabled { cursor: progress; }
   & img { display: block; max-inline-size: 100%; block-size: auto; }
 }
 .image-viewer {
@@ -289,6 +296,20 @@ button:disabled { cursor: wait; opacity: 0.5; }
 .palette:has(.article-actions) :is(.palette-search, .article-actions, .palette-footer) { flex-shrink: 0; }
 
 .palette-settings { padding: 0; color: var(--text-muted); }
+
+.folder-start {
+  block-size: 100dvh; display: flex; overflow-y: auto; overscroll-behavior: contain;
+  padding-block: max(2rem, env(safe-area-inset-top)) max(2rem, env(safe-area-inset-bottom));
+  padding-inline: max(var(--page-gutter), env(safe-area-inset-left)) max(var(--page-gutter), env(safe-area-inset-right));
+  line-height: 1.9; letter-spacing: var(--letter-spacing-interface); overflow-wrap: anywhere;
+  & section { inline-size: min(100%, 24rem); margin: auto; }
+  & .home-wordmark { margin-block-end: 2.75rem; }
+  & h1 { margin: 0; font-size: var(--heading-2-size); }
+  & p { margin-block: .75em 1.35em; text-wrap: pretty; }
+  & .save-button { inline-size: 100%; color: var(--paper); background: var(--text-ink); }
+  & details { margin-block-start: 1.2rem; font-size: .9rem; color: var(--text-muted); }
+  & summary { padding-block: .55rem; cursor: pointer; }
+}
 
 .folder-settings {
   overflow-wrap: anywhere;

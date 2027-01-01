@@ -37,7 +37,7 @@ export function titlePreview(root: HTMLElement, storage: () => StorageManager, c
     image.draggable = false;
     const load = async () => {
       const manager = storage();
-      const text = currentText(path) ?? await manager.readNote(path);
+      const text = currentText(path) ?? await manager.previewNote(path);
       if (!text || signal.aborted) return;
       const url = await previewUrl(text, manager, signal);
       if (!url) return;
