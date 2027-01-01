@@ -50,11 +50,50 @@ import threading
 import time
 
 
-def simctl(*args, timeout=90, env=None):
+def simctl(*args, timeout=120):
     return subprocess.run(
-        ["xcrun", "simctl", *args], check=True, timeout=timeout, env=env,
+        ["xcrun", "simctl", *args], check=True, timeout=timeout,
         stdout=subprocess.PIPE, text=True,
     ).stdout.strip()
+
+
+def run_smoke(udid, bundle, data, url):
+    # On a cold simulator, launch can block long after the app starts. Read
+    # the app's atomic result independently of simctl's stdout and exit time.
+    result = data / "Documents" / "result.txt"
+    started = data / "Documents" / "started"
+    for attempt in (1, 2):
+        print(f"Launching iPhone test (attempt {attempt})")
+        process = subprocess.Popen(
+            ["xcrun", "simctl", "launch", udid, bundle],
+            env=dict(os.environ, SIMCTL_CHILD_PURE_TEST_URL=url),
+        )
+        try:
+            deadline = time.monotonic() + 180
+            while not started.exists() and not result.exists():
+                if process.poll() not in (None, 0) or time.monotonic() >= deadline:
+                    break
+                time.sleep(0.5)
+            if started.exists() or result.exists():
+                # An assertion failure or a test timeout is final. Only the
+                # simulator failing to start the application may be retried.
+                deadline = time.monotonic() + 150
+                while not result.exists():
+                    if time.monotonic() >= deadline:
+                        sys.exit("WKWebView did not report a result within 150 seconds.")
+                    time.sleep(0.5)
+                message = result.read_text(encoding="utf-8")
+                if message != "ok":
+                    sys.exit(f"WKWebView smoke test failed: {message!r}")
+                print("WKWebView smoke test passed.")
+                return
+        finally:
+            if process.poll() is None:
+                process.kill()
+            process.wait()
+        if attempt == 1:
+            simctl("bootstatus", udid, "-b")
+    sys.exit("Simulator failed to launch the WKWebView test app twice.")
 
 
 catalog = json.loads(simctl("list", "-j"))
@@ -81,22 +120,12 @@ try:
     simctl("install", udid, sys.argv[1])
     bundle = "jp.pure.webview-smoke"
     data = Path(simctl("get_app_container", udid, bundle, "data"))
-    result = data / "Documents" / "result.txt"
     handler = partial(SimpleHTTPRequestHandler, directory="dist")
     with ThreadingHTTPServer(("127.0.0.1", 0), handler) as http, ExitStack() as stack:
         threading.Thread(target=http.serve_forever, daemon=True).start()
         stack.callback(http.shutdown)
         url = f"http://127.0.0.1:{http.server_port}/"
-        print(simctl("launch", udid, bundle, env=dict(os.environ, SIMCTL_CHILD_PURE_TEST_URL=url)))
-        deadline = time.monotonic() + 120
-        while not result.exists():
-            if time.monotonic() >= deadline:
-                sys.exit("WKWebView did not report a result within 120 seconds.")
-            time.sleep(0.5)
-        message = result.read_text(encoding="utf-8")
-        if message != "ok":
-            sys.exit(f"WKWebView smoke test failed: {message!r}")
-        print("WKWebView smoke test passed.")
+        run_smoke(udid, bundle, data, url)
 finally:
     try:
         simctl("shutdown", udid)

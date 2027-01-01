@@ -11,6 +11,7 @@ final class WebViewSmoke: UIResponder, UIApplicationDelegate, WKNavigationDelega
         didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
         do {
+            try Data().write(to: URL.documentsDirectory.appendingPathComponent("started"), options: .atomic)
             guard let origin = ProcessInfo.processInfo.environment["PURE_TEST_URL"],
                   let url = URL(string: origin), url.host == "127.0.0.1",
                   let fixture = Bundle.main.url(forResource: "fixture", withExtension: "js") else {
